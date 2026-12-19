@@ -1,0 +1,648 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Global Default Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================
+    // GLOBAL HARDENED PRIMITIVES
+    // =========================================================
+    function incoming() {
+      return request.resource.data;
+    }
+    function existing() {
+      return resource.data;
+    }
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function isStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+    function isNum(val) {
+      return val is number;
+    }
+    function isNonNegNum(val) {
+      return val is number && val >= 0;
+    }
+    function isPosNum(val) {
+      return val is number && val > 0;
+    }
+
+    // =========================================================
+    // MASTER GATE: SHOP MEMBERSHIP & RBAC HELPERS
+    // =========================================================
+    function shopDoc(shopId) {
+      return get(/databases/$(database)/documents/shops/$(shopId));
+    }
+    function memberPath(shopId, uid) {
+      return /databases/$(database)/documents/shops/$(shopId)/members/$(uid);
+    }
+    function isShopOwner(shopId) {
+      return isSignedIn() && exists(/databases/$(database)/documents/shops/$(shopId)) && shopDoc(shopId).data.ownerId == request.auth.uid;
+    }
+    function isShopOwnerAfter(shopId) {
+      return isSignedIn() && existsAfter(/databases/$(database)/documents/shops/$(shopId)) && getAfter(/databases/$(database)/documents/shops/$(shopId)).data.ownerId == request.auth.uid;
+    }
+    function isActiveMember(shopId) {
+      return isSignedIn() && (
+        isShopOwner(shopId) ||
+        (exists(memberPath(shopId, request.auth.uid)) && get(memberPath(shopId, request.auth.uid)).data.status == 'active')
+      );
+    }
+    function memberRole(shopId) {
+      return isShopOwner(shopId) ? 'owner' : get(memberPath(shopId, request.auth.uid)).data.role;
+    }
+    function hasPerm(shopId, perm) {
+      return isActiveMember(shopId) && (
+        memberRole(shopId) == 'owner' ||
+        (exists(memberPath(shopId, request.auth.uid)) &&
+         perm in get(memberPath(shopId, request.auth.uid)).data.permissions &&
+         get(memberPath(shopId, request.auth.uid)).data.permissions[perm] == true)
+      );
+    }
+
+    // =========================================================
+    // ENTITY VALIDATION BLUEPRINTS
+    // =========================================================
+    function isValidUserProfile(d) {
+      return d.keys().hasAll(['uid', 'email', 'displayName', 'language', 'theme']) &&
+        d.keys().hasOnly(['uid', 'email', 'displayName', 'language', 'theme', 'activeShopId', 'activeBranchId', 'updatedAt']) &&
+        d.uid == request.auth.uid &&
+        isStr(d.email, 3, 200) &&
+        isStr(d.displayName, 1, 120) &&
+        d.language in ['en', 'ta', 'hi', 'te', 'kn', 'ml', 'bn', 'mr', 'gu', 'pa', 'ur'] &&
+        d.theme in ['light', 'dark'] &&
+        (!('activeShopId' in d) || d.activeShopId == '' || isValidId(d.activeShopId)) &&
+        (!('activeBranchId' in d) || d.activeBranchId == '' || isValidId(d.activeBranchId));
+    }
+
+    function isValidUserShop(d) {
+      return d.keys().hasAll(['shopId', 'shopName', 'role', 'isDemo']) &&
+        d.keys().hasOnly(['shopId', 'shopName', 'role', 'isDemo', 'joinedAt']) &&
+        isValidId(d.shopId) &&
+        isStr(d.shopName, 1, 160) &&
+        d.role in ['owner', 'manager', 'cashier', 'inventory'] &&
+        d.isDemo is bool;
+    }
+
+    function isValidShop(d) {
+      return d.keys().hasAll(['name', 'ownerId', 'currency', 'allowNegativeStock', 'isDemo']) &&
+        d.keys().hasOnly(['name', 'ownerId', 'gstin', 'phone', 'address', 'currency', 'allowNegativeStock', 'lowStockDefault', 'expiryWarningDays', 'taxInclusive', 'isDemo', 'receiptFooter', 'notificationPrefs', 'createdAt', 'updatedAt']) &&
+        isStr(d.name, 2, 160) &&
+        isValidId(d.ownerId) &&
+        d.currency == 'INR' &&
+        d.allowNegativeStock is bool &&
+        d.isDemo is bool &&
+        (!('gstin' in d) || isStr(d.gstin, 0, 32)) &&
+        (!('phone' in d) || isStr(d.phone, 0, 32)) &&
+        (!('address' in d) || isStr(d.address, 0, 400)) &&
+        (!('receiptFooter' in d) || isStr(d.receiptFooter, 0, 280)) &&
+        (!('lowStockDefault' in d) || isNonNegNum(d.lowStockDefault)) &&
+        (!('expiryWarningDays' in d) || isNonNegNum(d.expiryWarningDays)) &&
+        (!('taxInclusive' in d) || d.taxInclusive is bool) &&
+        (!('notificationPrefs' in d) || d.notificationPrefs is map);
+    }
+
+    function isValidBranch(d) {
+      return d.keys().hasAll(['name', 'code', 'isActive']) &&
+        d.keys().hasOnly(['name', 'code', 'address', 'phone', 'isActive', 'createdAt']) &&
+        isStr(d.name, 2, 120) &&
+        isStr(d.code, 1, 24) &&
+        d.isActive is bool &&
+        (!('address' in d) || isStr(d.address, 0, 300)) &&
+        (!('phone' in d) || isStr(d.phone, 0, 32));
+    }
+
+    function isValidMember(d) {
+      return d.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'permissions']) &&
+        d.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'branchIds', 'permissions', 'status', 'language', 'invitedBy', 'createdAt', 'updatedAt']) &&
+        isValidId(d.uid) &&
+        isStr(d.email, 3, 200) &&
+        isStr(d.displayName, 1, 120) &&
+        d.role in ['owner', 'manager', 'cashier', 'inventory'] &&
+        d.status in ['active', 'inactive'] &&
+        d.permissions is map &&
+        (!('branchIds' in d) || (d.branchIds is list && d.branchIds.size() <= 50)) &&
+        (!('language' in d) || isStr(d.language, 2, 10)) &&
+        (!('invitedBy' in d) || isStr(d.invitedBy, 0, 128));
+    }
+
+    function isValidProduct(d) {
+      return d.keys().hasAll(['name', 'category', 'unit', 'purchasePrice', 'sellingPrice', 'gstRate', 'minStockLevel', 'isActive']) &&
+        d.keys().hasOnly(['name', 'sku', 'barcode', 'category', 'brand', 'unit', 'purchasePrice', 'sellingPrice', 'mrp', 'gstRate', 'minStockLevel', 'supplierId', 'imageUrl', 'isActive', 'createdAt', 'updatedAt']) &&
+        isStr(d.name, 1, 160) &&
+        isStr(d.category, 1, 80) &&
+        d.unit in ['piece', 'kg', 'gram', 'litre', 'packet', 'box'] &&
+        isNonNegNum(d.purchasePrice) &&
+        isNonNegNum(d.sellingPrice) &&
+        isNonNegNum(d.gstRate) && d.gstRate <= 100 &&
+        isNonNegNum(d.minStockLevel) &&
+        d.isActive is bool &&
+        (!('sku' in d) || isStr(d.sku, 0, 64)) &&
+        (!('barcode' in d) || isStr(d.barcode, 0, 64)) &&
+        (!('brand' in d) || isStr(d.brand, 0, 80)) &&
+        (!('mrp' in d) || isNonNegNum(d.mrp)) &&
+        (!('supplierId' in d) || isStr(d.supplierId, 0, 128)) &&
+        (!('imageUrl' in d) || isStr(d.imageUrl, 0, 600));
+    }
+
+    function isValidBatch(d) {
+      return d.keys().hasAll(['productId', 'branchId', 'batchNumber', 'purchaseRate', 'quantity', 'status']) &&
+        d.keys().hasOnly(['productId', 'branchId', 'batchNumber', 'mfgDate', 'expiryDate', 'purchaseRate', 'sellingRate', 'quantity', 'initialQuantity', 'supplierId', 'status', 'createdAt', 'updatedAt']) &&
+        isValidId(d.productId) &&
+        isValidId(d.branchId) &&
+        isStr(d.batchNumber, 1, 64) &&
+        isNonNegNum(d.purchaseRate) &&
+        isNum(d.quantity) &&
+        d.status in ['active', 'depleted', 'expired'] &&
+        (!('mfgDate' in d) || isStr(d.mfgDate, 0, 20)) &&
+        (!('expiryDate' in d) || isStr(d.expiryDate, 0, 20)) &&
+        (!('sellingRate' in d) || isNonNegNum(d.sellingRate)) &&
+        (!('initialQuantity' in d) || isNonNegNum(d.initialQuantity)) &&
+        (!('supplierId' in d) || isStr(d.supplierId, 0, 128));
+    }
+
+    function isValidStockMovement(d) {
+      return d.keys().hasAll(['productId', 'batchId', 'branchId', 'type', 'qtyChange', 'previousQty', 'newQty', 'actorUid']) &&
+        d.keys().hasOnly(['productId', 'batchId', 'branchId', 'type', 'qtyChange', 'previousQty', 'newQty', 'reason', 'referenceType', 'referenceId', 'actorUid', 'actorName', 'createdAt']) &&
+        isValidId(d.productId) &&
+        isValidId(d.batchId) &&
+        isValidId(d.branchId) &&
+        d.type in ['sale', 'bill_cancel', 'sale_return', 'damaged_return', 'purchase', 'purchase_return', 'adjustment'] &&
+        isNum(d.qtyChange) &&
+        isNum(d.previousQty) &&
+        isNum(d.newQty) &&
+        d.actorUid == request.auth.uid &&
+        (!('reason' in d) || isStr(d.reason, 0, 300)) &&
+        (!('referenceType' in d) || isStr(d.referenceType, 0, 40)) &&
+        (!('referenceId' in d) || isStr(d.referenceId, 0, 128)) &&
+        (!('actorName' in d) || isStr(d.actorName, 0, 120));
+    }
+
+    function isValidBill(d) {
+      return d.keys().hasAll(['billNumber', 'branchId', 'cashierUid', 'items', 'subtotal', 'totalAmount', 'status', 'paymentStatus']) &&
+        d.keys().hasOnly(['billNumber', 'branchId', 'customerId', 'customerName', 'customerPhone', 'cashierUid', 'cashierName', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'totalAmount', 'grossProfit', 'payments', 'paymentStatus', 'creditDue', 'status', 'cancelReason', 'cancelledByUid', 'cancelledByName', 'cancelledAt', 'reprintCount', 'reprintLog', 'shiftId', 'idempotencyKey', 'createdAt', 'updatedAt']) &&
+        isStr(d.billNumber, 1, 64) &&
+        isValidId(d.branchId) &&
+        isValidId(d.cashierUid) &&
+        d.items is list && d.items.size() >= 1 && d.items.size() <= 100 &&
+        isNonNegNum(d.subtotal) &&
+        isNonNegNum(d.totalAmount) &&
+        d.status in ['completed', 'partially_returned', 'returned', 'cancelled'] &&
+        d.paymentStatus in ['paid', 'partial', 'credit'] &&
+        (!('discountAmount' in d) || isNonNegNum(d.discountAmount)) &&
+        (!('taxAmount' in d) || isNonNegNum(d.taxAmount)) &&
+        (!('grossProfit' in d) || isNum(d.grossProfit)) &&
+        (!('creditDue' in d) || isNonNegNum(d.creditDue)) &&
+        (!('payments' in d) || (d.payments is list && d.payments.size() <= 10)) &&
+        (!('reprintCount' in d) || isNonNegNum(d.reprintCount)) &&
+        (!('reprintLog' in d) || (d.reprintLog is list && d.reprintLog.size() <= 50)) &&
+        (!('cancelReason' in d) || isStr(d.cancelReason, 0, 400)) &&
+        (!('cancelledByUid' in d) || isStr(d.cancelledByUid, 0, 128)) &&
+        (!('cancelledByName' in d) || isStr(d.cancelledByName, 0, 120)) &&
+        (!('customerId' in d) || isStr(d.customerId, 0, 128)) &&
+        (!('customerName' in d) || isStr(d.customerName, 0, 120)) &&
+        (!('customerPhone' in d) || isStr(d.customerPhone, 0, 32)) &&
+        (!('cashierName' in d) || isStr(d.cashierName, 0, 120)) &&
+        (!('shiftId' in d) || isStr(d.shiftId, 0, 128)) &&
+        (!('idempotencyKey' in d) || isStr(d.idempotencyKey, 0, 128));
+    }
+
+    function isValidSalesReturn(d) {
+      return d.keys().hasAll(['returnNumber', 'billId', 'billNumber', 'branchId', 'items', 'totalRefund', 'refundMethod', 'processedByUid']) &&
+        d.keys().hasOnly(['returnNumber', 'billId', 'billNumber', 'branchId', 'items', 'totalRefund', 'refundMethod', 'notes', 'status', 'shiftId', 'processedByUid', 'processedByName', 'createdAt']) &&
+        isStr(d.returnNumber, 1, 64) &&
+        isValidId(d.billId) &&
+        isStr(d.billNumber, 1, 64) &&
+        isValidId(d.branchId) &&
+        d.items is list && d.items.size() >= 1 && d.items.size() <= 100 &&
+        isPosNum(d.totalRefund) &&
+        d.refundMethod in ['cash', 'upi', 'card', 'credit_adjust'] &&
+        d.processedByUid == request.auth.uid &&
+        (!('notes' in d) || isStr(d.notes, 0, 400)) &&
+        (!('status' in d) || d.status == 'completed') &&
+        (!('shiftId' in d) || isStr(d.shiftId, 0, 128)) &&
+        (!('processedByName' in d) || isStr(d.processedByName, 0, 120));
+    }
+
+    function isValidSupplier(d) {
+      return d.keys().hasAll(['name', 'outstandingBalance', 'isActive']) &&
+        d.keys().hasOnly(['name', 'contactName', 'phone', 'email', 'address', 'gstin', 'productLines', 'outstandingBalance', 'isActive', 'createdAt', 'updatedAt']) &&
+        isStr(d.name, 1, 160) &&
+        isNonNegNum(d.outstandingBalance) &&
+        d.isActive is bool &&
+        (!('contactName' in d) || isStr(d.contactName, 0, 120)) &&
+        (!('phone' in d) || isStr(d.phone, 0, 32)) &&
+        (!('email' in d) || isStr(d.email, 0, 160)) &&
+        (!('address' in d) || isStr(d.address, 0, 300)) &&
+        (!('gstin' in d) || isStr(d.gstin, 0, 32)) &&
+        (!('productLines' in d) || isStr(d.productLines, 0, 300));
+    }
+
+    function isValidPurchase(d) {
+      return d.keys().hasAll(['purchaseNumber', 'supplierId', 'branchId', 'items', 'totalAmount', 'paymentStatus', 'status', 'createdByUid']) &&
+        d.keys().hasOnly(['purchaseNumber', 'invoiceNumber', 'supplierId', 'supplierName', 'branchId', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'totalAmount', 'paidAmount', 'paymentStatus', 'status', 'purchaseDate', 'notes', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt']) &&
+        isStr(d.purchaseNumber, 1, 64) &&
+        isValidId(d.supplierId) &&
+        isValidId(d.branchId) &&
+        d.items is list && d.items.size() >= 1 && d.items.size() <= 100 &&
+        isNonNegNum(d.totalAmount) &&
+        d.paymentStatus in ['paid', 'partial', 'unpaid'] &&
+        d.status in ['ordered', 'received', 'partial_return', 'returned'] &&
+        isValidId(d.createdByUid) &&
+        (!('invoiceNumber' in d) || isStr(d.invoiceNumber, 0, 64)) &&
+        (!('supplierName' in d) || isStr(d.supplierName, 0, 160)) &&
+        (!('subtotal' in d) || isNonNegNum(d.subtotal)) &&
+        (!('discountAmount' in d) || isNonNegNum(d.discountAmount)) &&
+        (!('taxAmount' in d) || isNonNegNum(d.taxAmount)) &&
+        (!('paidAmount' in d) || isNonNegNum(d.paidAmount)) &&
+        (!('purchaseDate' in d) || isStr(d.purchaseDate, 0, 20)) &&
+        (!('notes' in d) || isStr(d.notes, 0, 400)) &&
+        (!('createdByName' in d) || isStr(d.createdByName, 0, 120));
+    }
+
+    function isValidCustomer(d) {
+      return d.keys().hasAll(['name', 'creditLimit', 'outstandingBalance', 'totalPurchases']) &&
+        d.keys().hasOnly(['name', 'phone', 'email', 'address', 'creditLimit', 'outstandingBalance', 'totalPurchases', 'totalVisits', 'createdAt', 'updatedAt']) &&
+        isStr(d.name, 1, 140) &&
+        isNonNegNum(d.creditLimit) &&
+        isNonNegNum(d.outstandingBalance) &&
+        isNonNegNum(d.totalPurchases) &&
+        (!('phone' in d) || isStr(d.phone, 0, 32)) &&
+        (!('email' in d) || isStr(d.email, 0, 160)) &&
+        (!('address' in d) || isStr(d.address, 0, 300)) &&
+        (!('totalVisits' in d) || isNonNegNum(d.totalVisits));
+    }
+
+    function isValidExpense(d) {
+      return d.keys().hasAll(['category', 'title', 'amount', 'paymentMethod', 'branchId', 'expenseDate', 'recordedByUid']) &&
+        d.keys().hasOnly(['category', 'title', 'amount', 'paymentMethod', 'branchId', 'expenseDate', 'vendor', 'notes', 'receiptName', 'recordedByUid', 'recordedByName', 'createdAt']) &&
+        d.category in ['rent', 'electricity', 'salary', 'transport', 'maintenance', 'packaging', 'other'] &&
+        isStr(d.title, 1, 160) &&
+        isPosNum(d.amount) &&
+        d.paymentMethod in ['cash', 'upi', 'bank', 'card'] &&
+        isValidId(d.branchId) &&
+        isStr(d.expenseDate, 8, 20) &&
+        d.recordedByUid == request.auth.uid &&
+        (!('vendor' in d) || isStr(d.vendor, 0, 140)) &&
+        (!('notes' in d) || isStr(d.notes, 0, 400)) &&
+        (!('receiptName' in d) || isStr(d.receiptName, 0, 160)) &&
+        (!('recordedByName' in d) || isStr(d.recordedByName, 0, 120));
+    }
+
+    function isValidShift(d) {
+      return d.keys().hasAll(['branchId', 'cashierUid', 'status', 'openingBalance', 'cashSales', 'cashRefunds', 'cashDeposits', 'cashWithdrawals']) &&
+        d.keys().hasOnly(['branchId', 'cashierUid', 'cashierName', 'status', 'openingBalance', 'cashSales', 'cashRefunds', 'cashDeposits', 'cashWithdrawals', 'expectedClosing', 'actualClosing', 'discrepancy', 'notes', 'openedAt', 'closedAt']) &&
+        isValidId(d.branchId) &&
+        isValidId(d.cashierUid) &&
+        d.status in ['open', 'closed'] &&
+        isNonNegNum(d.openingBalance) &&
+        isNonNegNum(d.cashSales) &&
+        isNonNegNum(d.cashRefunds) &&
+        isNonNegNum(d.cashDeposits) &&
+        isNonNegNum(d.cashWithdrawals) &&
+        (!('expectedClosing' in d) || isNum(d.expectedClosing)) &&
+        (!('actualClosing' in d) || isNonNegNum(d.actualClosing)) &&
+        (!('discrepancy' in d) || isNum(d.discrepancy)) &&
+        (!('notes' in d) || isStr(d.notes, 0, 400)) &&
+        (!('cashierName' in d) || isStr(d.cashierName, 0, 120));
+    }
+
+    function isValidLedgerPayment(d) {
+      return d.keys().hasAll(['partyId', 'amount', 'method', 'actorUid']) &&
+        d.keys().hasOnly(['partyId', 'referenceId', 'amount', 'method', 'reference', 'notes', 'actorUid', 'actorName', 'createdAt']) &&
+        isValidId(d.partyId) &&
+        isPosNum(d.amount) &&
+        d.method in ['cash', 'upi', 'bank', 'card'] &&
+        d.actorUid == request.auth.uid &&
+        (!('referenceId' in d) || isStr(d.referenceId, 0, 128)) &&
+        (!('reference' in d) || isStr(d.reference, 0, 120)) &&
+        (!('notes' in d) || isStr(d.notes, 0, 300)) &&
+        (!('actorName' in d) || isStr(d.actorName, 0, 120));
+    }
+
+    function isValidAlert(d) {
+      return d.keys().hasAll(['type', 'severity', 'title', 'message', 'isRead']) &&
+        d.keys().hasOnly(['type', 'severity', 'title', 'message', 'entityId', 'branchId', 'isRead', 'createdAt']) &&
+        d.type in ['low_stock', 'out_of_stock', 'near_expiry', 'expired', 'customer_due', 'supplier_due', 'unusual_adjustment'] &&
+        d.severity in ['info', 'warning', 'critical'] &&
+        isStr(d.title, 1, 160) &&
+        isStr(d.message, 1, 400) &&
+        d.isRead is bool &&
+        (!('entityId' in d) || isStr(d.entityId, 0, 128)) &&
+        (!('branchId' in d) || isStr(d.branchId, 0, 128));
+    }
+
+    function isValidAuditLog(d) {
+      return d.keys().hasAll(['action', 'module', 'summary', 'actorUid', 'actorRole']) &&
+        d.keys().hasOnly(['action', 'module', 'entityType', 'entityId', 'summary', 'details', 'actorUid', 'actorName', 'actorRole', 'branchId', 'createdAt']) &&
+        isStr(d.action, 1, 80) &&
+        isStr(d.module, 1, 60) &&
+        isStr(d.summary, 1, 400) &&
+        d.actorUid == request.auth.uid &&
+        d.actorRole in ['owner', 'manager', 'cashier', 'inventory'] &&
+        (!('entityType' in d) || isStr(d.entityType, 0, 60)) &&
+        (!('entityId' in d) || isStr(d.entityId, 0, 128)) &&
+        (!('actorName' in d) || isStr(d.actorName, 0, 120)) &&
+        (!('branchId' in d) || isStr(d.branchId, 0, 128)) &&
+        (!('details' in d) || d.details is map);
+    }
+
+    function isValidCounter(d) {
+      return d.keys().hasAll(['seq', 'prefix']) &&
+        d.keys().hasOnly(['seq', 'prefix', 'updatedAt']) &&
+        isNonNegNum(d.seq) &&
+        isStr(d.prefix, 1, 20);
+    }
+
+    // =========================================================
+    // USER PROFILES & SHOP INDEX (PII ISOLATED)
+    // =========================================================
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow create: if isVerified() && isValidId(userId) && request.auth.uid == userId && isValidUserProfile(incoming());
+      allow update: if isVerified() && isValidId(userId) && request.auth.uid == userId &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'language', 'theme', 'activeShopId', 'activeBranchId', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /userShops/{userId}/memberships/{shopId} {
+      allow list: if isSignedIn() && request.auth.uid == userId;
+      allow get: if isSignedIn() && isValidId(userId) && isValidId(shopId) && request.auth.uid == userId;
+      allow create: if isVerified() && isValidId(userId) && isValidId(shopId) &&
+        request.auth.uid == userId &&
+        isValidUserShop(incoming()) &&
+        incoming().shopId == shopId &&
+        ((incoming().role == 'owner' && isShopOwnerAfter(shopId)) || isActiveMember(shopId));
+      allow update: if isVerified() && isValidId(userId) && isValidId(shopId) &&
+        request.auth.uid == userId && isValidUserShop(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['shopName']);
+      allow delete: if isVerified() && isValidId(userId) && isValidId(shopId) &&
+        (request.auth.uid == userId || isShopOwner(shopId));
+    }
+
+    // =========================================================
+    // SHOP TENANTS & SUBCOLLECTIONS (STRICT TENANT ISOLATION)
+    // =========================================================
+    match /shops/{shopId} {
+      allow get: if isValidId(shopId) && isActiveMember(shopId);
+      allow create: if isVerified() && isValidId(shopId) &&
+        isValidShop(incoming()) &&
+        incoming().ownerId == request.auth.uid;
+      allow update: if isVerified() && isValidId(shopId) && isShopOwner(shopId) &&
+        isValidShop(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().isDemo == existing().isDemo &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'gstin', 'phone', 'address', 'allowNegativeStock', 'lowStockDefault', 'expiryWarningDays', 'taxInclusive', 'receiptFooter', 'notificationPrefs', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(shopId) && isShopOwner(shopId) && existing().isDemo == true;
+
+      // Branches
+      match /branches/{branchId} {
+        allow list: if isActiveMember(shopId);
+        allow get: if isValidId(branchId) && isActiveMember(shopId);
+        allow create: if isVerified() && isValidId(branchId) && isShopOwnerAfter(shopId) && isValidBranch(incoming());
+        allow update: if isVerified() && isValidId(branchId) && isShopOwner(shopId) &&
+          isValidBranch(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'code', 'address', 'phone', 'isActive']);
+        allow delete: if false;
+      }
+
+      // Members / Employees
+      match /members/{memberUid} {
+        allow list: if isActiveMember(shopId);
+        allow get: if isValidId(memberUid) && isActiveMember(shopId);
+        allow create: if isVerified() && isValidId(memberUid) && isValidMember(incoming()) &&
+          incoming().uid == memberUid &&
+          (
+            (memberUid == request.auth.uid && incoming().role == 'owner' && isShopOwnerAfter(shopId)) ||
+            (hasPerm(shopId, 'canManageStaff') && incoming().role != 'owner')
+          );
+        allow update: if isVerified() && isValidId(memberUid) && isValidMember(incoming()) &&
+          incoming().uid == existing().uid &&
+          (
+            (hasPerm(shopId, 'canManageStaff') && existing().role != 'owner' && incoming().role != 'owner' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'branchIds', 'permissions', 'status', 'language', 'updatedAt'])) ||
+            (request.auth.uid == memberUid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'language', 'updatedAt']))
+          );
+        allow delete: if isVerified() && isValidId(memberUid) && isShopOwner(shopId) && existing().role != 'owner';
+      }
+
+      // Products
+      match /products/{productId} {
+        allow list: if isActiveMember(shopId);
+        allow get: if isValidId(productId) && isActiveMember(shopId);
+        allow create: if isVerified() && isValidId(productId) && hasPerm(shopId, 'canManageProducts') && isValidProduct(incoming());
+        allow update: if isVerified() && isValidId(productId) && hasPerm(shopId, 'canManageProducts') &&
+          isValidProduct(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sku', 'barcode', 'category', 'brand', 'unit', 'purchasePrice', 'sellingPrice', 'mrp', 'gstRate', 'minStockLevel', 'supplierId', 'imageUrl', 'isActive', 'updatedAt']);
+        allow delete: if isVerified() && isValidId(productId) && hasPerm(shopId, 'canManageProducts');
+      }
+
+      // Inventory Batches (Atomic POS deduction, bill cancel restore, return restore, purchase receipt)
+      match /batches/{batchId} {
+        allow list: if isActiveMember(shopId);
+        allow get: if isValidId(batchId) && isActiveMember(shopId);
+        allow create: if isVerified() && isValidId(batchId) &&
+          (hasPerm(shopId, 'canManageInventory') || hasPerm(shopId, 'canManagePurchases')) &&
+          isValidBatch(incoming());
+        allow update: if isVerified() && isValidId(batchId) && isValidBatch(incoming()) &&
+          incoming().productId == existing().productId &&
+          incoming().branchId == existing().branchId &&
+          (
+            hasPerm(shopId, 'canManageInventory') ||
+            hasPerm(shopId, 'canManagePurchases') ||
+            hasPerm(shopId, 'canBill') ||
+            hasPerm(shopId, 'canCancelBill') ||
+            hasPerm(shopId, 'canProcessReturn')
+          ) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'status', 'purchaseRate', 'sellingRate', 'expiryDate', 'mfgDate', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      // Immutable Stock Movement Ledger
+      match /stockMovements/{movementId} {
+        allow list: if isActiveMember(shopId);
+        allow get: if isValidId(movementId) && isActiveMember(shopId);
+        allow create: if isVerified() && isValidId(movementId) && isActiveMember(shopId) && isValidStockMovement(incoming());
+        allow update, delete: if false;
+      }
+
+      // POS Bills (with Terminal State Locking on 'cancelled' bills & Permission-Guarded Cancellation)
+      match /bills/{billId} {
+        allow list: if isActiveMember(shopId);
+        allow get: if isValidId(billId) && isActiveMember(shopId);
+        allow create: if isVerified() && isValidId(billId) &&
+          hasPerm(shopId, 'canBill') &&
+          isValidBill(incoming()) &&
+          incoming().cashierUid == request.auth.uid &&
+          incoming().status == 'completed';
+        allow update: if isVerified() && isValidId(billId) &&
+          isValidBill(incoming()) &&
+          incoming().billNumber == existing().billNumber &&
+          incoming().branchId == existing().branchId &&
+          incoming().cashierUid == existing().cashierUid &&
+          incoming().totalAmount == existing().totalAmount &&
+          (
+            // Action 1: Reprint Receipt Logging (allowed for any billing member even on cancelled bills)
+            (hasPerm(shopId, 'canBill') &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['reprintCount', 'reprintLog', 'updatedAt'])) ||
+            // Action 2: Permission-Guarded Bill Cancellation (terminal lock: cannot cancel already cancelled/returned bills)
+            (existing().status == 'completed' &&
+              incoming().status == 'cancelled' &&
+              hasPerm(shopId, 'canCancelBill') &&
+              incoming().cancelledByUid == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cancelReason', 'cancelledByUid', 'cancelledByName', 'cancelledAt', 'updatedAt'])) ||
+            // Action 3: Sales Return Item Quantity Update (terminal lock: cannot return cancelled bills)
+            (existing().status in ['completed', 'partially_returned'] &&
+              incoming().status in ['partially_returned', 'returned'] &&
+              hasPerm(shopId, 'canProcessReturn') &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'items', 'updatedAt'])) ||
+            // Action 4: Customer credit payment status settlement
+            (existing().status != 'cancelled' &&
+              hasPerm(shopId, 'canBill') &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['creditDue', 'paymentStatus', 'updatedAt']))
+          );
+        allow delete: if false;
+      }
+
+      // Sales Returns & Refunds (Immutable once created)
+      match /returns/{returnId} {
+        allow list: if isActiveMember(shopId);
+        allow get: if isValidId(returnId) && isActiveMember(shopId);
+        allow create: if isVerified() && isValidId(returnId) &&
+          hasPerm(shopId, 'canProcessReturn') &&
+          isValidSalesReturn(incoming()) &&
+          exists(/databases/$(database)/documents/shops/$(shopId)/bills/$(incoming().billId));
+        allow update, delete: if false;
+      }
+
+      // Suppliers
+      match /suppliers/{supplierId} {
+        allow list: if isActiveMember(shopId);
+        allow get: if isValidId(supplierId) && isActiveMember(shopId);
+        allow create: if isVerified() && isValidId(supplierId) && hasPerm(shopId, 'canManagePurchases') && isValidSupplier(incoming());
+        allow update: if isVerified() && isValidId(supplierId) && hasPerm(shopId, 'canManagePurchases') &&
+          isValidSupplier(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'contactName', 'phone', 'email', 'address', 'gstin', 'productLines', 'outstandingBalance', 'isActive', 'updatedAt']);
+        allow delete: if isVerified() && isValidId(supplierId) && isShopOwner(shopId);
+      }
+
+      // Purchases
+      match /purchases/{purchaseId} {
+        allow list: if isActiveMember(shopId);
+        allow get: if isValidId(purchaseId) && isActiveMember(shopId);
+        allow create: if isVerified() && isValidId(purchaseId) && hasPerm(shopId, 'canManagePurchases') &&
+          isValidPurchase(incoming()) &&
+          incoming().createdByUid == request.auth.uid;
+        allow update: if isVerified() && isValidId(purchaseId) && hasPerm(shopId, 'canManagePurchases') &&
+          isValidPurchase(incoming()) &&
+          incoming().purchaseNumber == existing().purchaseNumber &&
+          incoming().createdByUid == existing().createdByUid &&
+          existing().status != 'returned' &&
+          (
+            // Action 1: Confirming an ordered PO into received stock (allows adjusting delivered qty/rates/totals)
+            (existing().status == 'ordered' &&
+              incoming().status == 'received' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'paidAmount', 'items', 'subtotal', 'discountAmount', 'taxAmount', 'totalAmount', 'notes', 'updatedAt'])) ||
+            // Action 2: Payment settlement or purchase return on received PO
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'paidAmount', 'items', 'notes', 'updatedAt'])
+          );
+        allow delete: if false;
+      }
+
+      // Supplier Payments Ledger (Immutable)
+      match /supplierPayments/{paymentId} {
+        allow list: if hasPerm(shopId, 'canManagePurchases') || hasPerm(shopId, 'canViewReports');
+        allow get: if isValidId(paymentId) && (hasPerm(shopId, 'canManagePurchases') || hasPerm(shopId, 'canViewReports'));
+        allow create: if isVerified() && isValidId(paymentId) && hasPerm(shopId, 'canManagePurchases') && isValidLedgerPayment(incoming());
+        allow update, delete: if false;
+      }
+
+      // Customers
+      match /customers/{customerId} {
+        allow list: if isActiveMember(shopId);
+        allow get: if isValidId(customerId) && isActiveMember(shopId);
+        allow create: if isVerified() && isValidId(customerId) && hasPerm(shopId, 'canBill') && isValidCustomer(incoming());
+        allow update: if isVerified() && isValidId(customerId) &&
+          (hasPerm(shopId, 'canBill') || hasPerm(shopId, 'canProcessReturn')) &&
+          isValidCustomer(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'email', 'address', 'creditLimit', 'outstandingBalance', 'totalPurchases', 'totalVisits', 'updatedAt']);
+        allow delete: if isVerified() && isValidId(customerId) && isShopOwner(shopId);
+      }
+
+      // Customer Payments Ledger (Immutable)
+      match /customerPayments/{paymentId} {
+        allow list: if isActiveMember(shopId);
+        allow get: if isValidId(paymentId) && isActiveMember(shopId);
+        allow create: if isVerified() && isValidId(paymentId) && hasPerm(shopId, 'canBill') && isValidLedgerPayment(incoming());
+        allow update, delete: if false;
+      }
+
+      // Expenses
+      match /expenses/{expenseId} {
+        allow list: if hasPerm(shopId, 'canManageExpenses') || hasPerm(shopId, 'canViewReports');
+        allow get: if isValidId(expenseId) && (hasPerm(shopId, 'canManageExpenses') || hasPerm(shopId, 'canViewReports'));
+        allow create: if isVerified() && isValidId(expenseId) && hasPerm(shopId, 'canManageExpenses') && isValidExpense(incoming());
+        allow update: if isVerified() && isValidId(expenseId) && hasPerm(shopId, 'canManageExpenses') &&
+          isValidExpense(incoming()) &&
+          incoming().recordedByUid == existing().recordedByUid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'amount', 'paymentMethod', 'expenseDate', 'vendor', 'notes', 'receiptName']);
+        allow delete: if isVerified() && isValidId(expenseId) && isShopOwner(shopId);
+      }
+
+      // Cash Register Shifts
+      match /shifts/{shiftId} {
+        allow list: if isActiveMember(shopId);
+        allow get: if isValidId(shiftId) && isActiveMember(shopId);
+        allow create: if isVerified() && isValidId(shiftId) && hasPerm(shopId, 'canBill') &&
+          isValidShift(incoming()) &&
+          incoming().cashierUid == request.auth.uid &&
+          incoming().status == 'open';
+        allow update: if isVerified() && isValidId(shiftId) &&
+          isValidShift(incoming()) &&
+          existing().status == 'open' &&
+          (hasPerm(shopId, 'canBill') || hasPerm(shopId, 'canCancelBill') || hasPerm(shopId, 'canProcessReturn')) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'cashSales', 'cashRefunds', 'cashDeposits', 'cashWithdrawals', 'expectedClosing', 'actualClosing', 'discrepancy', 'notes', 'closedAt']);
+        allow delete: if false;
+      }
+
+      // In-app Alerts
+      match /alerts/{alertId} {
+        allow list: if hasPerm(shopId, 'canViewAlerts') || isActiveMember(shopId);
+        allow get: if isValidId(alertId) && isActiveMember(shopId);
+        allow create: if isVerified() && isValidId(alertId) && isActiveMember(shopId) && isValidAlert(incoming());
+        allow update: if isVerified() && isValidId(alertId) && isActiveMember(shopId) &&
+          isValidAlert(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
+        allow delete: if isVerified() && isValidId(alertId) && isShopOwner(shopId);
+      }
+
+      // Immutable Audit Logs
+      match /auditLogs/{logId} {
+        allow list: if hasPerm(shopId, 'canViewReports') || hasPerm(shopId, 'canCancelBill') || isShopOwner(shopId);
+        allow get: if isValidId(logId) && (hasPerm(shopId, 'canViewReports') || hasPerm(shopId, 'canCancelBill') || isShopOwner(shopId));
+        allow create: if isVerified() && isValidId(logId) && isActiveMember(shopId) && isValidAuditLog(incoming());
+        allow update, delete: if false;
+      }
+
+      // Atomic Sequence Counters
+      match /counters/{counterId} {
+        allow get: if isValidId(counterId) && isActiveMember(shopId);
+        allow create, update: if isVerified() && isValidId(counterId) && isActiveMember(shopId) && isValidCounter(incoming());
+        allow delete: if false;
+      }
+    }
+  }
+}

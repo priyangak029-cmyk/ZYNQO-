@@ -1,0 +1,402 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account preferences and active workspace selection.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "language": { "type": "string", "enum": ["en", "ta", "hi", "te", "kn", "ml", "bn", "mr", "gu", "pa", "ur"] },
+        "theme": { "type": "string", "enum": ["light", "dark"] },
+        "activeShopId": { "type": "string", "maxLength": 128 },
+        "activeBranchId": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "language", "theme"]
+    },
+    "UserShopMembership": {
+      "title": "UserShopMembership",
+      "description": "Index mapping a signed-in user to shops they belong to.",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopName": { "type": "string", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["owner", "manager", "cashier", "inventory"] },
+        "isDemo": { "type": "boolean" },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["shopId", "shopName", "role", "isDemo"]
+    },
+    "Shop": {
+      "title": "Shop",
+      "description": "A grocery store tenant containing branches, products, inventory, billing, and records.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "gstin": { "type": "string", "maxLength": 32 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "address": { "type": "string", "maxLength": 400 },
+        "currency": { "type": "string", "enum": ["INR"] },
+        "allowNegativeStock": { "type": "boolean" },
+        "lowStockDefault": { "type": "number" },
+        "expiryWarningDays": { "type": "number" },
+        "taxInclusive": { "type": "boolean" },
+        "isDemo": { "type": "boolean" },
+        "receiptFooter": { "type": "string", "maxLength": 280 },
+        "notificationPrefs": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "ownerId", "currency", "allowNegativeStock", "isDemo"]
+    },
+    "Branch": {
+      "title": "Branch",
+      "description": "Physical store branch belonging to a shop.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "code": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "address": { "type": "string", "maxLength": 300 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "code", "isActive"]
+    },
+    "ShopMember": {
+      "title": "ShopMember",
+      "description": "Employee or owner membership with role, branch scope, and granular permissions.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["owner", "manager", "cashier", "inventory"] },
+        "branchIds": { "type": "array" },
+        "permissions": { "type": "object" },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "language": { "type": "string", "maxLength": 10 },
+        "invitedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "status", "permissions"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Grocery SKU catalog record.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "sku": { "type": "string", "maxLength": 64 },
+        "barcode": { "type": "string", "maxLength": 64 },
+        "category": { "type": "string", "maxLength": 80 },
+        "brand": { "type": "string", "maxLength": 80 },
+        "unit": { "type": "string", "enum": ["piece", "kg", "gram", "litre", "packet", "box"] },
+        "purchasePrice": { "type": "number" },
+        "sellingPrice": { "type": "number" },
+        "mrp": { "type": "number" },
+        "gstRate": { "type": "number" },
+        "minStockLevel": { "type": "number" },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "imageUrl": { "type": "string", "maxLength": 600 },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "category", "unit", "purchasePrice", "sellingPrice", "gstRate", "minStockLevel", "isActive"]
+    },
+    "Batch": {
+      "title": "Batch",
+      "description": "Branch-level product inventory batch with manufacturing and expiry dates.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "batchNumber": { "type": "string", "maxLength": 64 },
+        "mfgDate": { "type": "string", "maxLength": 20 },
+        "expiryDate": { "type": "string", "maxLength": 20 },
+        "purchaseRate": { "type": "number" },
+        "sellingRate": { "type": "number" },
+        "quantity": { "type": "number" },
+        "initialQuantity": { "type": "number" },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "depleted", "expired"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["productId", "branchId", "batchNumber", "purchaseRate", "quantity", "status"]
+    },
+    "StockMovement": {
+      "title": "StockMovement",
+      "description": "Immutable ledger entry for every stock deduction, restoration, purchase, or adjustment.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "maxLength": 128 },
+        "batchId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["sale", "bill_cancel", "sale_return", "damaged_return", "purchase", "purchase_return", "adjustment"] },
+        "qtyChange": { "type": "number" },
+        "previousQty": { "type": "number" },
+        "newQty": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 300 },
+        "referenceType": { "type": "string", "maxLength": 40 },
+        "referenceId": { "type": "string", "maxLength": 128 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["productId", "batchId", "branchId", "type", "qtyChange", "previousQty", "newQty", "actorUid"]
+    },
+    "Bill": {
+      "title": "Bill",
+      "description": "Completed, partially returned, returned, or cancelled POS bill.",
+      "type": "object",
+      "properties": {
+        "billNumber": { "type": "string", "maxLength": 64 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "customerPhone": { "type": "string", "maxLength": 32 },
+        "cashierUid": { "type": "string", "maxLength": 128 },
+        "cashierName": { "type": "string", "maxLength": 120 },
+        "items": { "type": "array" },
+        "subtotal": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "taxAmount": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "grossProfit": { "type": "number" },
+        "payments": { "type": "array" },
+        "paymentStatus": { "type": "string", "enum": ["paid", "partial", "credit"] },
+        "creditDue": { "type": "number" },
+        "status": { "type": "string", "enum": ["completed", "partially_returned", "returned", "cancelled"] },
+        "cancelReason": { "type": "string", "maxLength": 400 },
+        "cancelledByUid": { "type": "string", "maxLength": 128 },
+        "cancelledByName": { "type": "string", "maxLength": 120 },
+        "cancelledAt": { "type": "string", "format": "date-time" },
+        "reprintCount": { "type": "number" },
+        "reprintLog": { "type": "array" },
+        "shiftId": { "type": "string", "maxLength": 128 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["billNumber", "branchId", "cashierUid", "items", "subtotal", "totalAmount", "status", "paymentStatus"]
+    },
+    "SalesReturn": {
+      "title": "SalesReturn",
+      "description": "Sales return and refund record linked to an original POS bill.",
+      "type": "object",
+      "properties": {
+        "returnNumber": { "type": "string", "maxLength": 64 },
+        "billId": { "type": "string", "maxLength": 128 },
+        "billNumber": { "type": "string", "maxLength": 64 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "items": { "type": "array" },
+        "totalRefund": { "type": "number" },
+        "refundMethod": { "type": "string", "enum": ["cash", "upi", "card", "credit_adjust"] },
+        "notes": { "type": "string", "maxLength": 400 },
+        "status": { "type": "string", "enum": ["completed"] },
+        "shiftId": { "type": "string", "maxLength": 128 },
+        "processedByUid": { "type": "string", "maxLength": 128 },
+        "processedByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["returnNumber", "billId", "billNumber", "branchId", "items", "totalRefund", "refundMethod", "processedByUid"]
+    },
+    "Supplier": {
+      "title": "Supplier",
+      "description": "Grocery vendor/supplier master record and outstanding payable balance.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 160 },
+        "contactName": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "maxLength": 160 },
+        "address": { "type": "string", "maxLength": 300 },
+        "gstin": { "type": "string", "maxLength": 32 },
+        "productLines": { "type": "string", "maxLength": 300 },
+        "outstandingBalance": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "outstandingBalance", "isActive"]
+    },
+    "Purchase": {
+      "title": "Purchase",
+      "description": "Purchase order / supplier invoice with batch creation and payment status.",
+      "type": "object",
+      "properties": {
+        "purchaseNumber": { "type": "string", "maxLength": 64 },
+        "invoiceNumber": { "type": "string", "maxLength": 64 },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "supplierName": { "type": "string", "maxLength": 160 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "items": { "type": "array" },
+        "subtotal": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "taxAmount": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "paidAmount": { "type": "number" },
+        "paymentStatus": { "type": "string", "enum": ["paid", "partial", "unpaid"] },
+        "status": { "type": "string", "enum": ["ordered", "received", "partial_return", "returned"] },
+        "purchaseDate": { "type": "string", "maxLength": 20 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["purchaseNumber", "supplierId", "branchId", "items", "totalAmount", "paymentStatus", "status", "createdByUid"]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Customer directory record with credit limit and outstanding balance.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 140 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "maxLength": 160 },
+        "address": { "type": "string", "maxLength": 300 },
+        "creditLimit": { "type": "number" },
+        "outstandingBalance": { "type": "number" },
+        "totalPurchases": { "type": "number" },
+        "totalVisits": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "creditLimit", "outstandingBalance", "totalPurchases"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Operational store expense record deducted from gross profit for net profit.",
+      "type": "object",
+      "properties": {
+        "category": { "type": "string", "enum": ["rent", "electricity", "salary", "transport", "maintenance", "packaging", "other"] },
+        "title": { "type": "string", "maxLength": 160 },
+        "amount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["cash", "upi", "bank", "card"] },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "expenseDate": { "type": "string", "maxLength": 20 },
+        "vendor": { "type": "string", "maxLength": 140 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "receiptName": { "type": "string", "maxLength": 160 },
+        "recordedByUid": { "type": "string", "maxLength": 128 },
+        "recordedByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["category", "title", "amount", "paymentMethod", "branchId", "expenseDate", "recordedByUid"]
+    },
+    "Shift": {
+      "title": "Shift",
+      "description": "Cash register shift open/close record with expected vs actual reconciliation.",
+      "type": "object",
+      "properties": {
+        "branchId": { "type": "string", "maxLength": 128 },
+        "cashierUid": { "type": "string", "maxLength": 128 },
+        "cashierName": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["open", "closed"] },
+        "openingBalance": { "type": "number" },
+        "cashSales": { "type": "number" },
+        "cashRefunds": { "type": "number" },
+        "cashDeposits": { "type": "number" },
+        "cashWithdrawals": { "type": "number" },
+        "expectedClosing": { "type": "number" },
+        "actualClosing": { "type": "number" },
+        "discrepancy": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 400 },
+        "openedAt": { "type": "string", "format": "date-time" },
+        "closedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["branchId", "cashierUid", "status", "openingBalance", "cashSales", "cashRefunds", "cashDeposits", "cashWithdrawals"]
+    },
+    "LedgerPayment": {
+      "title": "LedgerPayment",
+      "description": "Payment record for supplier payables or customer credit settlements.",
+      "type": "object",
+      "properties": {
+        "partyId": { "type": "string", "maxLength": 128 },
+        "referenceId": { "type": "string", "maxLength": 128 },
+        "amount": { "type": "number" },
+        "method": { "type": "string", "enum": ["cash", "upi", "bank", "card"] },
+        "reference": { "type": "string", "maxLength": 120 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["partyId", "amount", "method", "actorUid"]
+    },
+    "AlertItem": {
+      "title": "AlertItem",
+      "description": "In-app notification entry for stock, expiry, payments, or unusual adjustments.",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["low_stock", "out_of_stock", "near_expiry", "expired", "customer_due", "supplier_due", "unusual_adjustment"] },
+        "severity": { "type": "string", "enum": ["info", "warning", "critical"] },
+        "title": { "type": "string", "maxLength": 160 },
+        "message": { "type": "string", "maxLength": 400 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["type", "severity", "title", "message", "isRead"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable security and operations audit log entry.",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "maxLength": 80 },
+        "module": { "type": "string", "maxLength": 60 },
+        "entityType": { "type": "string", "maxLength": 60 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 400 },
+        "details": { "type": "object" },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorName": { "type": "string", "maxLength": 120 },
+        "actorRole": { "type": "string", "maxLength": 40 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["action", "module", "summary", "actorUid", "actorRole"]
+    },
+    "Counter": {
+      "title": "Counter",
+      "description": "Atomic sequence counter for bill, return, and purchase numbering.",
+      "type": "object",
+      "properties": {
+        "seq": { "type": "number" },
+        "prefix": { "type": "string", "maxLength": 20 }
+      },
+      "required": ["seq", "prefix"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "User profile and language/theme preferences" },
+    "/userShops/{userId}/memberships/{shopId}": { "schema": { "$ref": "#/entities/UserShopMembership" }, "description": "Per-user shop membership index" },
+    "/shops/{shopId}": { "schema": { "$ref": "#/entities/Shop" }, "description": "Grocery shop root record" },
+    "/shops/{shopId}/branches/{branchId}": { "schema": { "$ref": "#/entities/Branch" }, "description": "Store branches" },
+    "/shops/{shopId}/members/{memberUid}": { "schema": { "$ref": "#/entities/ShopMember" }, "description": "Shop employee memberships and permissions" },
+    "/shops/{shopId}/products/{productId}": { "schema": { "$ref": "#/entities/Product" }, "description": "Product catalog" },
+    "/shops/{shopId}/batches/{batchId}": { "schema": { "$ref": "#/entities/Batch" }, "description": "Branch inventory batches" },
+    "/shops/{shopId}/stockMovements/{movementId}": { "schema": { "$ref": "#/entities/StockMovement" }, "description": "Immutable stock movement ledger" },
+    "/shops/{shopId}/bills/{billId}": { "schema": { "$ref": "#/entities/Bill" }, "description": "POS bills" },
+    "/shops/{shopId}/returns/{returnId}": { "schema": { "$ref": "#/entities/SalesReturn" }, "description": "Sales returns and refunds" },
+    "/shops/{shopId}/suppliers/{supplierId}": { "schema": { "$ref": "#/entities/Supplier" }, "description": "Suppliers" },
+    "/shops/{shopId}/purchases/{purchaseId}": { "schema": { "$ref": "#/entities/Purchase" }, "description": "Purchases and supplier invoices" },
+    "/shops/{shopId}/supplierPayments/{paymentId}": { "schema": { "$ref": "#/entities/LedgerPayment" }, "description": "Supplier payment ledger" },
+    "/shops/{shopId}/customers/{customerId}": { "schema": { "$ref": "#/entities/Customer" }, "description": "Customers" },
+    "/shops/{shopId}/customerPayments/{paymentId}": { "schema": { "$ref": "#/entities/LedgerPayment" }, "description": "Customer payment ledger" },
+    "/shops/{shopId}/expenses/{expenseId}": { "schema": { "$ref": "#/entities/Expense" }, "description": "Shop operational expenses" },
+    "/shops/{shopId}/shifts/{shiftId}": { "schema": { "$ref": "#/entities/Shift" }, "description": "Cash register shifts" },
+    "/shops/{shopId}/alerts/{alertId}": { "schema": { "$ref": "#/entities/AlertItem" }, "description": "In-app alerts and notifications" },
+    "/shops/{shopId}/auditLogs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "Immutable audit trail" },
+    "/shops/{shopId}/counters/{counterId}": { "schema": { "$ref": "#/entities/Counter" }, "description": "Sequential bill/return/purchase counters" }
+  }
+}

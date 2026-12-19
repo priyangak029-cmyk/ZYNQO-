@@ -1,0 +1,6 @@
+{
+  "name": "ZYNQO",
+  "description": "Smart multi-branch grocery shop management platform for India with atomic POS billing, bill cancellation, sales returns, batch inventory, purchases, expenses, cash register shifts, analytics reports, alerts, multi-language support, and a permission-scoped AI Shop Assistant.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
