@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { doc, setDoc, updateDoc, serverTimestamp } from 'firebase/firestore';
 import {
   Send,
@@ -12,6 +12,9 @@ import {
   Plus,
   History,
   Trash2,
+  UserPlus,
+  Copy,
+  Ban,
 } from 'lucide-react';
 import { authFetch, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { daysUntil, formatDateTime, round2, safeId } from '../lib/format';
@@ -22,11 +25,16 @@ import {
   type RolePermissions,
   type Shop,
   type ShopMember,
+  type StaffInvite,
   type UserRole,
 } from '../lib/types';
 import {
+  createStaffInvite,
   deleteDemoShop,
+  loadShopInvites,
+  revokeStaffInvite,
   saveShopSettings,
+  toggleMemberStatus,
   type ActorContext,
   type ShopCollectionsSnapshot,
 } from '../services/shopService';
@@ -66,8 +74,17 @@ export function AssistantStaffSettingsView({
   const [question, setQuestion] = useState('');
   const [asking, setAsking] = useState(false);
 
-  // ---- Staff / Audit ----
-  const [staffTab, setStaffTab] = useState<'members' | 'audit'>('members');
+  // ---- Staff / Audit / Invites ----
+  const [staffTab, setStaffTab] = useState<'members' | 'invites' | 'audit'>('members');
+  const [invites, setInvites] = useState<StaffInvite[]>([]);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [invName, setInvName] = useState('');
+  const [invEmail, setInvEmail] = useState('');
+  const [invRole, setInvRole] = useState<Exclude<UserRole, 'owner'>>('cashier');
+  const [invBranches, setInvBranches] = useState<string[]>([]);
+  const [invPerms, setInvPerms] = useState<RolePermissions>({ ...DEFAULT_ROLE_PERMISSIONS.cashier });
+  const [invBusy, setInvBusy] = useState(false);
+
   const [addBranchOpen, setAddBranchOpen] = useState(false);
   const [brName, setBrName] = useState('');
   const [brCode, setBrCode] = useState('');
@@ -85,6 +102,13 @@ export function AssistantStaffSettingsView({
 
   const canManageStaff = actor.role === 'owner' || actor.permissions.canManageStaff;
   const canViewReports = actor.role === 'owner' || actor.permissions.canViewReports;
+
+  useEffect(() => {
+    if (mode !== 'employees' || !canManageStaff) return;
+    loadShopInvites(shop.id)
+      .then(setInvites)
+      .catch(() => setInvites([]));
+  }, [mode, shop.id, canManageStaff]);
 
   const shopContextPayload = useMemo(() => {
     const activeBills = snapshot.bills.filter((b) => b.status !== 'cancelled');
@@ -222,6 +246,65 @@ export function AssistantStaffSettingsView({
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `shops/${shop.id}/members/${member.id}`);
     }
+  };
+
+  const openInviteModal = () => {
+    setInvName('');
+    setInvEmail('');
+    setInvRole('cashier');
+    setInvBranches(snapshot.branches.map((b) => b.id));
+    setInvPerms({ ...DEFAULT_ROLE_PERMISSIONS.cashier });
+    setInviteOpen(true);
+  };
+
+  const handleSendInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!invEmail.trim() || !invName.trim()) return;
+    setInvBusy(true);
+    try {
+      await createStaffInvite({
+        shopId: shop.id,
+        shopName: shop.name,
+        email: invEmail,
+        displayName: invName,
+        role: invRole,
+        branchIds: invBranches.length ? invBranches : snapshot.branches.map((b) => b.id),
+        permissions: invPerms,
+        actor,
+      });
+      onToast(
+        'success',
+        `Invite created for ${invEmail.toLowerCase()}. Ask them to open ZYNQO → Employee tab and sign in with that email.`
+      );
+      setInviteOpen(false);
+      setStaffTab('invites');
+      const next = await loadShopInvites(shop.id);
+      setInvites(next);
+      await onRefresh();
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Could not create invite.');
+    } finally {
+      setInvBusy(false);
+    }
+  };
+
+  const handleRevokeInvite = async (inv: StaffInvite) => {
+    try {
+      await revokeStaffInvite(inv.id);
+      onToast('info', `Revoked invite for ${inv.email}.`);
+      setInvites((prev) => prev.map((x) => (x.id === inv.id ? { ...x, status: 'revoked' } : x)));
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Could not revoke invite.');
+    }
+  };
+
+  const handleCopyInviteNote = (inv: StaffInvite) => {
+    const appUrl = window.location.origin;
+    const msg = `You've been invited to join ${inv.shopName} on ZYNQO as ${inv.role}. Open ${appUrl}, switch to the "Employee" tab, and sign in with ${inv.email} to accept your invitation.`;
+    navigator.clipboard?.writeText(msg).then(
+      () => onToast('success', 'Invite instructions copied to clipboard.'),
+      () => onToast('info', msg)
+    );
   };
 
   const handleAddBranch = async (e: React.FormEvent) => {
@@ -365,7 +448,7 @@ export function AssistantStaffSettingsView({
               Role-based permissions for billing, bill cancellation, returns, inventory, and reports.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
               <button
                 onClick={() => setStaffTab('members')}
@@ -373,13 +456,26 @@ export function AssistantStaffSettingsView({
               >
                 <Shield className="w-3.5 h-3.5 inline mr-1" /> Staff ({snapshot.members.length})
               </button>
+              {canManageStaff && (
+                <button
+                  onClick={() => setStaffTab('invites')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md ${staffTab === 'invites' ? 'bg-white dark:bg-slate-900 shadow-sm' : 'text-slate-600 dark:text-slate-400'}`}
+                >
+                  <Mail className="w-3.5 h-3.5 inline mr-1" /> Invites ({invites.filter((i) => i.status === 'pending').length})
+                </button>
+              )}
               <button
                 onClick={() => setStaffTab('audit')}
                 className={`px-3 py-1.5 text-xs font-medium rounded-md ${staffTab === 'audit' ? 'bg-white dark:bg-slate-900 shadow-sm' : 'text-slate-600 dark:text-slate-400'}`}
               >
-                <History className="w-3.5 h-3.5 inline mr-1" /> Audit Logs ({snapshot.auditLogs.length})
+                <History className="w-3.5 h-3.5 inline mr-1" /> Audit ({snapshot.auditLogs.length})
               </button>
             </div>
+            {canManageStaff && (
+              <button onClick={openInviteModal} className={btnPrimaryCls + ' text-xs'}>
+                <UserPlus className="w-3.5 h-3.5" /> Invite Employee
+              </button>
+            )}
             {actor.role === 'owner' && (
               <button onClick={() => setAddBranchOpen(true)} className={btnSecondaryCls + ' text-xs'}>
                 <Plus className="w-3.5 h-3.5" /> Add Branch
@@ -396,11 +492,14 @@ export function AssistantStaffSettingsView({
                   <tr>
                     <th className="px-4 py-3 font-medium">Employee</th>
                     <th className="px-4 py-3 font-medium">Role</th>
-                    <th className="px-4 py-3 font-medium text-center">POS Bill</th>
-                    <th className="px-4 py-3 font-medium text-center">Cancel Bill</th>
-                    <th className="px-4 py-3 font-medium text-center">Returns</th>
+                    <th className="px-4 py-3 font-medium text-center">Bill</th>
+                    <th className="px-4 py-3 font-medium text-center">Cancel</th>
+                    <th className="px-4 py-3 font-medium text-center">Return</th>
+                    <th className="px-4 py-3 font-medium text-center">Products</th>
                     <th className="px-4 py-3 font-medium text-center">Inventory</th>
+                    <th className="px-4 py-3 font-medium text-center">Purchases</th>
                     <th className="px-4 py-3 font-medium text-center">Reports</th>
+                    <th className="px-4 py-3 font-medium text-right">Status</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -425,7 +524,15 @@ export function AssistantStaffSettingsView({
                           </select>
                         )}
                       </td>
-                      {(['canBill', 'canCancelBill', 'canProcessReturn', 'canManageInventory', 'canViewReports'] as Array<keyof RolePermissions>).map((pk) => (
+                      {([
+                        'canBill',
+                        'canCancelBill',
+                        'canProcessReturn',
+                        'canManageProducts',
+                        'canManageInventory',
+                        'canManagePurchases',
+                        'canViewReports',
+                      ] as Array<keyof RolePermissions>).map((pk) => (
                         <td key={pk} className="px-4 py-3 text-center">
                           <input
                             type="checkbox"
@@ -436,8 +543,98 @@ export function AssistantStaffSettingsView({
                           />
                         </td>
                       ))}
+                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                        {m.role === 'owner' || !canManageStaff ? (
+                          <StatusLabel tone="emerald" label="ACTIVE" />
+                        ) : (
+                          <button
+                            onClick={async () => {
+                              const next = m.status === 'active' ? 'inactive' : 'active';
+                              await toggleMemberStatus(shop.id, m, next);
+                              onToast('info', `${m.displayName} marked ${next}.`);
+                              await onRefresh();
+                            }}
+                            className="text-xs font-semibold hover:underline"
+                          >
+                            <StatusLabel tone={m.status === 'active' ? 'emerald' : 'red'} label={m.status.toUpperCase()} />
+                          </button>
+                        )}
+                      </td>
                     </tr>
                   ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {staffTab === 'invites' && (
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm text-left">
+                <thead className="bg-slate-50 dark:bg-slate-800/50 text-xs text-slate-500">
+                  <tr>
+                    <th className="px-4 py-3 font-medium">Employee</th>
+                    <th className="px-4 py-3 font-medium">Role</th>
+                    <th className="px-4 py-3 font-medium">Branches</th>
+                    <th className="px-4 py-3 font-medium">Status</th>
+                    <th className="px-4 py-3 font-medium text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {invites.map((inv) => (
+                    <tr key={inv.id}>
+                      <td className="px-4 py-3">
+                        <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">{inv.displayName}</div>
+                        <div className="text-[11px] font-mono text-slate-500">{inv.email}</div>
+                      </td>
+                      <td className="px-4 py-3 text-xs capitalize text-slate-700 dark:text-slate-300">
+                        {inv.role}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-500">
+                        {inv.branchIds
+                          .map((id) => snapshot.branches.find((b) => b.id === id)?.code || 'Branch')
+                          .join(', ') || 'All'}
+                      </td>
+                      <td className="px-4 py-3">
+                        <StatusLabel
+                          tone={
+                            inv.status === 'accepted'
+                              ? 'emerald'
+                              : inv.status === 'pending'
+                                ? 'amber'
+                                : 'red'
+                          }
+                          label={inv.status.toUpperCase()}
+                        />
+                      </td>
+                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                        {inv.status === 'pending' && (
+                          <div className="inline-flex gap-1.5">
+                            <button
+                              onClick={() => handleCopyInviteNote(inv)}
+                              className={btnSecondaryCls + ' text-xs py-1 px-2.5 min-h-[30px]'}
+                            >
+                              <Copy className="w-3 h-3" /> Copy Message
+                            </button>
+                            <button
+                              onClick={() => handleRevokeInvite(inv)}
+                              className={btnDangerCls + ' text-xs py-1 px-2.5 min-h-[30px]'}
+                            >
+                              <Ban className="w-3 h-3" /> Revoke
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                  {invites.length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-10 text-center text-xs text-slate-400">
+                        No invitations sent yet. Click &ldquo;Invite Employee&rdquo; to add a manager, cashier, or inventory staff member.
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>
@@ -494,6 +691,90 @@ export function AssistantStaffSettingsView({
             </div>
           </div>
         )}
+
+        <Modal open={inviteOpen} title="Invite Employee" subtitle={`They will join ${shop.name} after signing in with the exact invited email on the Employee tab.`} onClose={() => setInviteOpen(false)} size="md">
+          <form onSubmit={handleSendInvite} className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Field label="Employee Name" required>
+                <input className={inputCls} value={invName} onChange={(e) => setInvName(e.target.value)} placeholder="e.g., Karthik R." required />
+              </Field>
+              <Field label="Email Address" required>
+                <input type="email" className={inputCls} value={invEmail} onChange={(e) => setInvEmail(e.target.value)} placeholder="staff@gmail.com" required />
+              </Field>
+            </div>
+            <Field label="Role" required>
+              <select
+                className={inputCls}
+                value={invRole}
+                onChange={(e) => {
+                  const r = e.target.value as Exclude<UserRole, 'owner'>;
+                  setInvRole(r);
+                  setInvPerms({ ...DEFAULT_ROLE_PERMISSIONS[r] });
+                }}
+              >
+                <option value="cashier">Cashier (POS Billing &amp; Alerts)</option>
+                <option value="inventory">Inventory Staff (Products, Stock &amp; Purchases)</option>
+                <option value="manager">Manager (Operations, Returns &amp; Reports)</option>
+              </select>
+            </Field>
+            <div className="space-y-1.5">
+              <div className="text-xs font-medium text-slate-700 dark:text-slate-300">Assigned Branches</div>
+              <div className="flex flex-wrap gap-2">
+                {snapshot.branches.map((br) => {
+                  const checked = invBranches.includes(br.id);
+                  return (
+                    <label key={br.id} className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          setInvBranches((prev) =>
+                            checked ? prev.filter((id) => id !== br.id) : [...prev, br.id]
+                          )
+                        }
+                        className="accent-emerald-700"
+                      />
+                      {br.name}
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <div className="text-xs font-medium text-slate-700 dark:text-slate-300">Permissions</div>
+              <div className="grid grid-cols-2 gap-1.5 text-xs">
+                {([
+                  ['canBill', 'POS Billing'],
+                  ['canCancelBill', 'Cancel Bills'],
+                  ['canProcessReturn', 'Sales Returns'],
+                  ['canManageProducts', 'Manage Products'],
+                  ['canManageInventory', 'Adjust Inventory'],
+                  ['canManagePurchases', 'Purchases & Suppliers'],
+                  ['canManageExpenses', 'Log Expenses'],
+                  ['canViewReports', 'View Profit & Reports'],
+                  ['canViewAlerts', 'View Alerts'],
+                  ['canManageStaff', 'Manage Staff'],
+                ] as Array<[keyof RolePermissions, string]>).map(([key, label]) => (
+                  <label key={key} className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(invPerms[key])}
+                      onChange={() => setInvPerms((prev) => ({ ...prev, [key]: !prev[key] }))}
+                      className="accent-emerald-700"
+                    />
+                    {label}
+                  </label>
+                ))}
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setInviteOpen(false)} className={btnSecondaryCls}>Cancel</button>
+              <button type="submit" disabled={invBusy} className={btnPrimaryCls}>
+                {invBusy ? 'Sending…' : 'Create Invitation'}
+              </button>
+            </div>
+          </form>
+        </Modal>
 
         <Modal open={addBranchOpen} title="Add Store Branch" onClose={() => setAddBranchOpen(false)} size="sm">
           <form onSubmit={handleAddBranch} className="space-y-3">

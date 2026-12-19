@@ -1,21 +1,43 @@
 import React, { useState } from 'react';
-import { Store, ShieldCheck, ArrowRight, Sun, Moon, Globe, Sparkles, LogOut } from 'lucide-react';
+import {
+  Store,
+  ShieldCheck,
+  ArrowRight,
+  Sun,
+  Moon,
+  Globe,
+  Sparkles,
+  LogOut,
+  Users,
+  Mail,
+  Check,
+  X,
+  RefreshCw,
+} from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { LANGUAGES, t } from '../lib/i18n';
-import type { LanguageCode, UserShopMembership } from '../lib/types';
-import { btnPrimaryCls, btnSecondaryCls, Field, inputCls } from './ui/Primitives';
+import type { LanguageCode, StaffInvite, UserShopMembership } from '../lib/types';
+import { btnPrimaryCls, btnSecondaryCls, Field, inputCls, StatusLabel } from './ui/Primitives';
 
 interface AuthOnboardingProps {
   user: User | null;
   memberships: UserShopMembership[];
+  pendingInvites: StaffInvite[];
   language: LanguageCode;
   theme: 'light' | 'dark';
   busy: boolean;
   onChangeLanguage: (lang: LanguageCode) => void;
   onToggleTheme: () => void;
   onSignInGoogle: () => void;
+  onEmailSignIn: (email: string, password: string) => Promise<void>;
+  onEmailSignUp: (name: string, email: string, password: string) => Promise<void>;
+  onResetPassword: (email: string) => Promise<void>;
+  onResendVerification: () => Promise<void>;
+  onRefreshUser: () => Promise<void>;
   onSignOut: () => void;
   onSelectShop: (shopId: string) => void;
+  onAcceptInvite: (invite: StaffInvite) => Promise<void>;
+  onDeclineInvite: (invite: StaffInvite) => Promise<void>;
   onCreateShop: (data: {
     shopName: string;
     gstin: string;
@@ -32,17 +54,33 @@ const HERO_IMG = '/src/assets/images/zynqo_store_hero_1797685682309.jpg';
 export function AuthOnboarding({
   user,
   memberships,
+  pendingInvites,
   language,
   theme,
   busy,
   onChangeLanguage,
   onToggleTheme,
   onSignInGoogle,
+  onEmailSignIn,
+  onEmailSignUp,
+  onResetPassword,
+  onResendVerification,
+  onRefreshUser,
   onSignOut,
   onSelectShop,
+  onAcceptInvite,
+  onDeclineInvite,
   onCreateShop,
   onLaunchDemo,
 }: AuthOnboardingProps) {
+  const [loginPersona, setLoginPersona] = useState<'owner' | 'employee'>('owner');
+  const [emailMode, setEmailMode] = useState<'signin' | 'signup' | 'reset'>('signin');
+  const [showEmailForm, setShowEmailForm] = useState(false);
+  const [fullName, setFullName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [authMsg, setAuthMsg] = useState<{ type: 'error' | 'info'; text: string } | null>(null);
+
   const [mode, setMode] = useState<'choose' | 'create'>('choose');
   const [shopName, setShopName] = useState('');
   const [gstin, setGstin] = useState('');
@@ -52,7 +90,33 @@ export function AuthOnboarding({
   const [branchCode, setBranchCode] = useState('MAIN');
   const [err, setErr] = useState<string | null>(null);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleEmailSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthMsg(null);
+    try {
+      if (emailMode === 'reset') {
+        await onResetPassword(email);
+        setAuthMsg({ type: 'info', text: 'Password reset link sent. Check your inbox.' });
+        return;
+      }
+      if (emailMode === 'signup') {
+        await onEmailSignUp(fullName, email, password);
+        setAuthMsg({
+          type: 'info',
+          text: 'Account created! Please verify your email from the link sent to your inbox.',
+        });
+        return;
+      }
+      await onEmailSignIn(email, password);
+    } catch (e) {
+      setAuthMsg({
+        type: 'error',
+        text: e instanceof Error ? e.message : 'Authentication failed.',
+      });
+    }
+  };
+
+  const handleSubmitShop = async (e: React.FormEvent) => {
     e.preventDefault();
     setErr(null);
     if (shopName.trim().length < 2) {
@@ -68,7 +132,7 @@ export function AuthOnboarding({
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
-      {/* Top 3-zone bar */}
+      {/* Top bar */}
       <header className="flex items-center justify-between gap-6 px-5 sm:px-8 h-16 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
         <div className="font-display text-xl font-bold tracking-tight text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0">
           ZYNQO
@@ -108,7 +172,7 @@ export function AuthOnboarding({
       {/* Main 2-column editorial split */}
       <main className="flex-1 grid grid-cols-1 lg:grid-cols-12 items-stretch">
         {/* Left editorial hero image */}
-        <div className="relative lg:col-span-7 min-h-[280px] lg:min-h-[calc(100vh-4rem)] overflow-hidden bg-slate-900">
+        <div className="relative lg:col-span-7 min-h-[260px] lg:min-h-[calc(100vh-4rem)] overflow-hidden bg-slate-900">
           <img
             src={HERO_IMG}
             alt="Modern Indian neighborhood grocery store interior"
@@ -127,9 +191,9 @@ export function AuthOnboarding({
               {t(language, 'auth.subtitle')}
             </p>
             <div className="pt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-300">
-              <span>Atomic Bill Cancellation</span>
+              <span>Role-Based Owner &amp; Staff Login</span>
               <span aria-hidden="true">·</span>
-              <span>Restockable vs Damaged Returns</span>
+              <span>Atomic Batch Stock &amp; Billing</span>
               <span aria-hidden="true">·</span>
               <span>English, தமிழ் &amp; हिन्दी</span>
             </div>
@@ -138,17 +202,65 @@ export function AuthOnboarding({
 
         {/* Right sign-in / workspace setup panel */}
         <div className="lg:col-span-5 flex flex-col justify-center p-6 sm:p-10 lg:p-12 bg-white dark:bg-slate-900 border-t lg:border-t-0 lg:border-l border-slate-200 dark:border-slate-800">
-          <div className="max-w-md w-full mx-auto space-y-6">
+          <div className="max-w-md w-full mx-auto space-y-5">
             {!user ? (
               <>
-                <div className="space-y-2">
+                {/* Owner vs Employee Sign-In Switcher */}
+                <div className="grid grid-cols-2 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden bg-slate-50 dark:bg-slate-950 p-1 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLoginPersona('owner');
+                      setAuthMsg(null);
+                    }}
+                    className={`flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-md transition-colors ${
+                      loginPersona === 'owner'
+                        ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-400 border border-slate-200 dark:border-slate-700'
+                        : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <Store className="w-3.5 h-3.5" />
+                    Store Owner
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLoginPersona('employee');
+                      setAuthMsg(null);
+                    }}
+                    className={`flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-md transition-colors ${
+                      loginPersona === 'employee'
+                        ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-400 border border-slate-200 dark:border-slate-700'
+                        : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <Users className="w-3.5 h-3.5" />
+                    Employee
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
                   <h2 className="font-display text-2xl font-bold tracking-tight">
-                    Sign in to ZYNQO
+                    {loginPersona === 'owner' ? 'Store Owner Sign In' : 'Employee Sign In'}
                   </h2>
                   <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                    Access your live grocery stores, employee workspaces, or launch an isolated demo store to explore every workflow.
+                    {loginPersona === 'owner'
+                      ? 'Create and manage multiple branches, invite employees, assign permissions, and monitor live profit & GST reports.'
+                      : 'Sign in with the exact Google or email address your store owner invited. You will automatically see your assigned store invitation.'}
                   </p>
                 </div>
+
+                {authMsg && (
+                  <div
+                    className={`px-3 py-2 rounded-lg border text-xs ${
+                      authMsg.type === 'error'
+                        ? 'border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300'
+                        : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
+                    }`}
+                  >
+                    {authMsg.text}
+                  </div>
+                )}
 
                 <button
                   onClick={onSignInGoogle}
@@ -156,24 +268,136 @@ export function AuthOnboarding({
                   className={btnPrimaryCls + ' w-full py-3 text-sm font-semibold'}
                 >
                   <ShieldCheck className="w-4 h-4" />
-                  {busy ? 'Connecting...' : t(language, 'auth.signInGoogle')}
+                  {busy
+                    ? 'Connecting...'
+                    : loginPersona === 'owner'
+                      ? 'Continue with Google as Owner'
+                      : 'Continue with Google as Employee'}
                 </button>
 
-                <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3 text-xs text-slate-500 dark:text-slate-400">
-                  <p className="font-medium text-slate-700 dark:text-slate-300">Built for daily checkout &amp; owner control</p>
-                  <div className="grid grid-cols-1 gap-2">
-                    <div className="flex items-start gap-2">
-                      <span className="text-emerald-700 dark:text-emerald-400 font-mono">01</span>
-                      <span>Permission-guarded POS bill cancellation and sales returns with atomic batch stock restoration.</span>
+                <div className="flex items-center gap-3 text-[11px] text-slate-400">
+                  <div className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
+                  <span>or use email &amp; password</span>
+                  <div className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
+                </div>
+
+                {!showEmailForm ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowEmailForm(true)}
+                    className={btnSecondaryCls + ' w-full py-2.5 text-xs'}
+                  >
+                    <Mail className="w-4 h-4" />
+                    Sign in / Register with Email
+                  </button>
+                ) : (
+                  <form onSubmit={handleEmailSubmit} className="space-y-3 pt-1">
+                    <div className="flex gap-4 border-b border-slate-200 dark:border-slate-800 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEmailMode('signin');
+                          setAuthMsg(null);
+                        }}
+                        className={`pb-2 font-semibold border-b-2 ${
+                          emailMode === 'signin'
+                            ? 'border-emerald-700 text-emerald-700 dark:text-emerald-400'
+                            : 'border-transparent text-slate-500'
+                        }`}
+                      >
+                        Sign In
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEmailMode('signup');
+                          setAuthMsg(null);
+                        }}
+                        className={`pb-2 font-semibold border-b-2 ${
+                          emailMode === 'signup'
+                            ? 'border-emerald-700 text-emerald-700 dark:text-emerald-400'
+                            : 'border-transparent text-slate-500'
+                        }`}
+                      >
+                        Create Account
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEmailMode('reset');
+                          setAuthMsg(null);
+                        }}
+                        className={`pb-2 font-semibold border-b-2 ${
+                          emailMode === 'reset'
+                            ? 'border-emerald-700 text-emerald-700 dark:text-emerald-400'
+                            : 'border-transparent text-slate-500'
+                        }`}
+                      >
+                        Forgot Password
+                      </button>
                     </div>
-                    <div className="flex items-start gap-2">
-                      <span className="text-emerald-700 dark:text-emerald-400 font-mono">02</span>
-                      <span>Strict shop &amp; branch data isolation with immutable audit trails for every financial change.</span>
-                    </div>
-                    <div className="flex items-start gap-2">
-                      <span className="text-emerald-700 dark:text-emerald-400 font-mono">03</span>
-                      <span>Cash register shift reconciliation, supplier payables, customer ledgers, and GST reports.</span>
-                    </div>
+
+                    {emailMode === 'signup' && (
+                      <Field label="Full Name" required>
+                        <input
+                          className={inputCls}
+                          value={fullName}
+                          onChange={(e) => setFullName(e.target.value)}
+                          placeholder={loginPersona === 'owner' ? 'Store Owner Name' : 'Employee Name'}
+                          required
+                        />
+                      </Field>
+                    )}
+
+                    <Field label="Email Address" required>
+                      <input
+                        type="email"
+                        className={inputCls}
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        placeholder={loginPersona === 'owner' ? 'owner@store.in' : 'staff@store.in'}
+                        required
+                      />
+                    </Field>
+
+                    {emailMode !== 'reset' && (
+                      <Field label="Password" required>
+                        <input
+                          type="password"
+                          minLength={6}
+                          className={inputCls}
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          placeholder="Minimum 6 characters"
+                          required
+                        />
+                      </Field>
+                    )}
+
+                    <button type="submit" disabled={busy} className={btnPrimaryCls + ' w-full py-2.5 text-xs'}>
+                      {busy
+                        ? 'Please wait...'
+                        : emailMode === 'signin'
+                          ? `Sign In as ${loginPersona === 'owner' ? 'Owner' : 'Employee'}`
+                          : emailMode === 'signup'
+                            ? 'Create Account'
+                            : 'Send Password Reset Link'}
+                    </button>
+                  </form>
+                )}
+
+                <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs text-slate-500 dark:text-slate-400">
+                  <div className="flex items-start gap-2">
+                    <span className="text-emerald-700 dark:text-emerald-400 font-mono">01</span>
+                    <span>
+                      {loginPersona === 'owner'
+                        ? 'Invite cashiers, managers, and inventory staff directly from the Employees page.'
+                        : 'Roles (Manager, Cashier, Inventory) and exact permissions are enforced strictly by the database.'}
+                    </span>
+                  </div>
+                  <div className="flex items-start gap-2">
+                    <span className="text-emerald-700 dark:text-emerald-400 font-mono">02</span>
+                    <span>Every bill, cancellation, return, and stock adjustment logs the signed-in employee automatically.</span>
                   </div>
                 </div>
               </>
@@ -181,12 +405,88 @@ export function AuthOnboarding({
               <>
                 <div className="space-y-1">
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Signed in as {user.email}
+                    Signed in as {user.email} · {loginPersona === 'employee' ? 'Employee mode' : 'Owner mode'}
                   </p>
                   <h2 className="font-display text-2xl font-bold tracking-tight">
                     Select your workspace
                   </h2>
                 </div>
+
+                {/* Email verification banner for email/password sign-ups */}
+                {!user.emailVerified && (
+                  <div className="p-3.5 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 space-y-2 text-xs">
+                    <div className="font-semibold text-amber-900 dark:text-amber-300">
+                      Verify your email to unlock full access
+                    </div>
+                    <p className="text-amber-800 dark:text-amber-400">
+                      Open the verification link sent to <span className="font-mono">{user.email}</span>, then click refresh below.
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={onResendVerification}
+                        className={btnSecondaryCls + ' text-xs py-1 px-2.5 min-h-[30px]'}
+                      >
+                        Resend Link
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onRefreshUser}
+                        className={btnPrimaryCls + ' text-xs py-1 px-2.5 min-h-[30px]'}
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        I&apos;ve Verified — Refresh
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Pending Store Invitations */}
+                {pendingInvites.length > 0 && (
+                  <div className="space-y-2">
+                    <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                      Pending Store Invitations ({pendingInvites.length})
+                    </p>
+                    <div className="divide-y divide-emerald-200 dark:divide-emerald-900 border border-emerald-200 dark:border-emerald-900 rounded-lg overflow-hidden bg-emerald-50/50 dark:bg-emerald-950/20">
+                      {pendingInvites.map((inv) => (
+                        <div key={inv.id} className="p-3.5 space-y-2.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                {inv.shopName}
+                              </div>
+                              <div className="text-xs text-slate-600 dark:text-slate-400">
+                                Invited by {inv.invitedByName || 'Store Owner'} ·{' '}
+                                <span className="font-semibold capitalize">{inv.role}</span>
+                              </div>
+                            </div>
+                            <StatusLabel tone="emerald" label="INVITED" />
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={busy || !user.emailVerified}
+                              onClick={() => onAcceptInvite(inv)}
+                              className={btnPrimaryCls + ' text-xs py-1.5 px-3 min-h-[34px] flex-1'}
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              Accept &amp; Join Store
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy || !user.emailVerified}
+                              onClick={() => onDeclineInvite(inv)}
+                              className={btnSecondaryCls + ' text-xs py-1.5 px-2.5 min-h-[34px]'}
+                              title="Decline invitation"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {memberships.length > 0 && (
                   <div className="space-y-2">
@@ -215,18 +515,29 @@ export function AuthOnboarding({
                   </div>
                 )}
 
-                <div className="space-y-3 pt-2">
+                {memberships.length === 0 && pendingInvites.length === 0 && loginPersona === 'employee' && (
+                  <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/40 text-xs text-slate-600 dark:text-slate-300 space-y-1">
+                    <div className="font-semibold">No store invitations found yet</div>
+                    <p className="text-slate-500 dark:text-slate-400">
+                      Ask your store owner to invite <span className="font-mono">{user.email}</span> from their <strong>Employees</strong> page, then refresh this screen.
+                    </p>
+                  </div>
+                )}
+
+                <div className="space-y-2.5 pt-2">
                   <button
                     onClick={() => setMode('create')}
-                    disabled={busy}
-                    className={btnPrimaryCls + ' w-full py-2.5'}
+                    disabled={busy || !user.emailVerified}
+                    className={
+                      (loginPersona === 'owner' ? btnPrimaryCls : btnSecondaryCls) + ' w-full py-2.5'
+                    }
                   >
                     <Store className="w-4 h-4" />
                     {t(language, 'auth.createShop')}
                   </button>
                   <button
                     onClick={onLaunchDemo}
-                    disabled={busy}
+                    disabled={busy || !user.emailVerified}
                     className={btnSecondaryCls + ' w-full py-2.5'}
                   >
                     <Sparkles className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
@@ -238,7 +549,7 @@ export function AuthOnboarding({
                 </div>
               </>
             ) : (
-              <form onSubmit={handleSubmit} className="space-y-4">
+              <form onSubmit={handleSubmitShop} className="space-y-4">
                 <div className="space-y-1">
                   <h2 className="font-display text-2xl font-bold tracking-tight">
                     {t(language, 'auth.createShop')}

@@ -6,6 +6,7 @@ import {
   serverTimestamp,
   getDocs,
   query,
+  where,
   orderBy,
   limit,
   updateDoc,
@@ -34,6 +35,7 @@ import {
   type Shift,
   type Shop,
   type ShopMember,
+  type StaffInvite,
   type Supplier,
   type UserRole,
 } from '../lib/types';
@@ -1989,3 +1991,198 @@ export async function deleteDemoShop(uid: string, shopId: string): Promise<void>
     handleFirestoreError(err, OperationType.DELETE, `shops/${shopId}`);
   }
 }
+
+// =========================================================
+// EMPLOYEE INVITES & ACCESS MANAGEMENT
+// =========================================================
+
+export async function createStaffInvite(params: {
+  shopId: string;
+  shopName: string;
+  email: string;
+  displayName: string;
+  role: Exclude<UserRole, 'owner'>;
+  branchIds: string[];
+  permissions: RolePermissions;
+  actor: ActorContext;
+}): Promise<string> {
+  if (!params.actor.permissions.canManageStaff && params.actor.role !== 'owner') {
+    throw new Error('Permission denied: your role cannot invite employees.');
+  }
+  const cleanEmail = params.email.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('Please enter a valid employee email address.');
+  }
+  const inviteId = safeId('inv');
+  const path = `invites/${inviteId}`;
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'invites', inviteId), {
+      shopId: params.shopId,
+      shopName: params.shopName.trim().slice(0, 160),
+      email: cleanEmail.slice(0, 200),
+      displayName: params.displayName.trim().slice(0, 120) || cleanEmail.split('@')[0],
+      role: params.role,
+      branchIds: params.branchIds.slice(0, 50),
+      permissions: params.permissions,
+      status: 'pending',
+      invitedBy: params.actor.uid,
+      invitedByName: params.actor.name.slice(0, 120),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'shops', params.shopId, 'auditLogs', safeId('log')), {
+      action: 'EMPLOYEE_INVITED',
+      module: 'employees',
+      entityType: 'invite',
+      entityId: inviteId,
+      summary: `Invited ${params.displayName} (${cleanEmail}) as ${params.role}`.slice(0, 400),
+      actorUid: params.actor.uid,
+      actorName: params.actor.name.slice(0, 120),
+      actorRole: params.actor.role,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return inviteId;
+  } catch (err) {
+    if (err instanceof Error && !err.message.includes('Missing or insufficient permissions')) throw err;
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function loadShopInvites(shopId: string): Promise<StaffInvite[]> {
+  try {
+    const q = query(
+      collection(db, 'invites'),
+      where('shopId', '==', shopId),
+      limit(100)
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<StaffInvite, 'id'>) }))
+      .sort((a, b) => (b.createdAt?.toMillis?.() ?? 0) - (a.createdAt?.toMillis?.() ?? 0));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `invites?shopId=${shopId}`);
+  }
+}
+
+export async function loadMyPendingInvites(email: string): Promise<StaffInvite[]> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail) return [];
+  try {
+    const q = query(
+      collection(db, 'invites'),
+      where('email', '==', cleanEmail),
+      limit(30)
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<StaffInvite, 'id'>) }))
+      .filter((inv) => inv.status === 'pending');
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'invites?email=self');
+  }
+}
+
+export async function acceptStaffInviteAtomic(params: {
+  invite: StaffInvite;
+  uid: string;
+  email: string;
+  displayName: string;
+  language: LanguageCode;
+}): Promise<void> {
+  const { invite } = params;
+  const path = `invites/${invite.id}`;
+  try {
+    const batch = writeBatch(db);
+    // 1. Create active member record matching exact invite role/permissions/branches
+    batch.set(doc(db, 'shops', invite.shopId, 'members', params.uid), {
+      uid: params.uid,
+      email: params.email.trim().toLowerCase().slice(0, 200),
+      displayName: (params.displayName || invite.displayName || 'Employee').slice(0, 120),
+      role: invite.role,
+      branchIds: invite.branchIds,
+      permissions: invite.permissions,
+      status: 'active',
+      language: params.language,
+      invitedBy: invite.invitedBy,
+      inviteId: invite.id,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    // 2. Add to user's shop index
+    batch.set(doc(db, 'userShops', params.uid, 'memberships', invite.shopId), {
+      shopId: invite.shopId,
+      shopName: invite.shopName,
+      role: invite.role,
+      isDemo: false,
+      joinedAt: serverTimestamp(),
+    });
+
+    // 3. Mark invite accepted
+    batch.update(doc(db, 'invites', invite.id), {
+      status: 'accepted',
+      acceptedByUid: params.uid,
+      acceptedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+
+    // 4. Audit log (now user is an active member)
+    await setDoc(doc(db, 'shops', invite.shopId, 'auditLogs', safeId('log')), {
+      action: 'EMPLOYEE_JOINED',
+      module: 'employees',
+      entityType: 'member',
+      entityId: params.uid,
+      summary: `${params.displayName || invite.displayName} (${params.email.toLowerCase()}) accepted invite and joined as ${invite.role}`.slice(0, 400),
+      actorUid: params.uid,
+      actorName: (params.displayName || invite.displayName || 'Employee').slice(0, 120),
+      actorRole: invite.role,
+      createdAt: serverTimestamp(),
+    }).catch(() => undefined);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function declineStaffInvite(inviteId: string, uid: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'invites', inviteId), {
+      status: 'declined',
+      acceptedByUid: uid,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `invites/${inviteId}`);
+  }
+}
+
+export async function revokeStaffInvite(inviteId: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'invites', inviteId), {
+      status: 'revoked',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `invites/${inviteId}`);
+  }
+}
+
+export async function toggleMemberStatus(
+  shopId: string,
+  member: ShopMember,
+  nextStatus: 'active' | 'inactive'
+): Promise<void> {
+  if (member.role === 'owner') return;
+  try {
+    await updateDoc(doc(db, 'shops', shopId, 'members', member.id), {
+      status: nextStatus,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `shops/${shopId}/members/${member.id}`);
+  }
+}
+

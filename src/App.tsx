@@ -36,7 +36,12 @@ import {
   auth,
   db,
   logOut,
+  mapAuthError,
+  sendRecoveryEmail,
+  sendVerification,
+  signInWithEmail,
   signInWithGoogle,
+  signUpWithEmail,
   testConnection,
 } from './lib/firebase';
 import { safeId } from './lib/format';
@@ -47,10 +52,14 @@ import {
   type LanguageCode,
   type NavRoute,
   type Shop,
+  type StaffInvite,
   type UserShopMembership,
 } from './lib/types';
 import {
+  acceptStaffInviteAtomic,
   createShopWorkspace,
+  declineStaffInvite,
+  loadMyPendingInvites,
   loadShopSnapshot,
   type ActorContext,
   type ShopCollectionsSnapshot,
@@ -88,6 +97,7 @@ function ZynqoApp() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [memberships, setMemberships] = useState<UserShopMembership[]>([]);
+  const [pendingInvites, setPendingInvites] = useState<StaffInvite[]>([]);
   const [activeShop, setActiveShop] = useState<Shop | null>(null);
   const [snapshot, setSnapshot] = useState<ShopCollectionsSnapshot>(EMPTY_SNAPSHOT);
   const [selectedBranchId, setSelectedBranchId] = useState<string>('all');
@@ -184,19 +194,23 @@ function ZynqoApp() {
 
   // Firebase Auth listener
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      setUser(fbUser);
-      if (!fbUser) {
-        setMemberships([]);
-        setActiveShop(null);
-        setSnapshot(EMPTY_SNAPSHOT);
-        setAuthReady(true);
-        return;
-      }
+    let cancelled = false;
+    const isOfflineErr = (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+      return msg.includes('offline') || msg.includes('unavailable') || msg.includes('network');
+    };
+
+    const hydrateUser = async (fbUser: User, attempt = 0): Promise<void> => {
       try {
-        const list = await loadMemberships(fbUser.uid);
+        const [list, myInvites] = await Promise.all([
+          loadMemberships(fbUser.uid),
+          fbUser.email ? loadMyPendingInvites(fbUser.email).catch(() => []) : Promise.resolve([]),
+        ]);
+        if (cancelled) return;
         setMemberships(list);
+        setPendingInvites(myInvites);
         const profSnap = await getDoc(doc(db, 'users', fbUser.uid));
+        if (cancelled) return;
         if (profSnap.exists()) {
           const pd = profSnap.data();
           if (pd.language === 'en' || pd.language === 'ta' || pd.language === 'hi') {
@@ -210,13 +224,46 @@ function ZynqoApp() {
           }
         }
       } catch (err) {
+        if (cancelled) return;
+        if (isOfflineErr(err) && attempt < 2) {
+          await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+          if (!cancelled) {
+            return hydrateUser(fbUser, attempt + 1);
+          }
+          return;
+        }
         console.error('Auth hydration error:', err);
-      } finally {
+        addToast(
+          'error',
+          isOfflineErr(err)
+            ? 'Unable to reach Cloud Firestore. Please check your internet connection and refresh.'
+            : err instanceof Error
+              ? err.message
+              : 'Could not load your account workspaces.'
+        );
+      }
+    };
+
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      setUser(fbUser);
+      if (!fbUser) {
+        setMemberships([]);
+        setPendingInvites([]);
+        setActiveShop(null);
+        setSnapshot(EMPTY_SNAPSHOT);
+        setAuthReady(true);
+        return;
+      }
+      await hydrateUser(fbUser);
+      if (!cancelled) {
         setAuthReady(true);
       }
     });
-    return unsub;
-  }, [loadMemberships, openShop]);
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [loadMemberships, openShop, addToast]);
 
   const refreshSnapshot = useCallback(async () => {
     if (!activeShop) return;
@@ -253,7 +300,110 @@ function ZynqoApp() {
     try {
       await signInWithGoogle();
     } catch (err) {
-      addToast('error', err instanceof Error ? err.message : 'Sign-in was cancelled or failed.');
+      addToast('error', mapAuthError(err));
+    } finally {
+      setBusyAuth(false);
+    }
+  };
+
+  const handleEmailSignIn = async (em: string, pw: string) => {
+    setBusyAuth(true);
+    try {
+      await signInWithEmail(em, pw);
+    } catch (err) {
+      throw new Error(mapAuthError(err));
+    } finally {
+      setBusyAuth(false);
+    }
+  };
+
+  const handleEmailSignUp = async (name: string, em: string, pw: string) => {
+    setBusyAuth(true);
+    try {
+      await signUpWithEmail(name, em, pw);
+      addToast('success', 'Account created! Verify your email link to continue.');
+    } catch (err) {
+      throw new Error(mapAuthError(err));
+    } finally {
+      setBusyAuth(false);
+    }
+  };
+
+  const handleResetPassword = async (em: string) => {
+    setBusyAuth(true);
+    try {
+      await sendRecoveryEmail(em);
+    } catch (err) {
+      throw new Error(mapAuthError(err));
+    } finally {
+      setBusyAuth(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    try {
+      await sendVerification();
+      addToast('success', 'Verification link resent to your email.');
+    } catch (err) {
+      addToast('error', mapAuthError(err));
+    }
+  };
+
+  const handleRefreshUser = async () => {
+    if (!auth.currentUser) return;
+    setBusyAuth(true);
+    try {
+      await auth.currentUser.reload();
+      await auth.currentUser.getIdToken(true);
+      setUser(auth.currentUser);
+      if (auth.currentUser.email) {
+        const myInvites = await loadMyPendingInvites(auth.currentUser.email).catch(() => []);
+        setPendingInvites(myInvites);
+      }
+      const list = await loadMemberships(auth.currentUser.uid).catch(() => memberships);
+      setMemberships(list);
+      addToast(
+        auth.currentUser.emailVerified ? 'success' : 'info',
+        auth.currentUser.emailVerified ? 'Email verified! You are ready to continue.' : 'Email is still pending verification.'
+      );
+    } finally {
+      setBusyAuth(false);
+    }
+  };
+
+  const handleAcceptInvite = async (invite: StaffInvite) => {
+    if (!user?.email) return;
+    setBusyAuth(true);
+    try {
+      await acceptStaffInviteAtomic({
+        invite,
+        uid: user.uid,
+        email: user.email,
+        displayName: user.displayName ?? invite.displayName,
+        language,
+      });
+      setPendingInvites((prev) => prev.filter((i) => i.id !== invite.id));
+      const updatedList = await loadMemberships(user.uid);
+      setMemberships(updatedList);
+      await openShop(invite.shopId, user.uid);
+      setRoute('dashboard');
+      addToast('success', `Welcome to ${invite.shopName}! Joined as ${invite.role}.`);
+    } catch (err) {
+      addToast('error', err instanceof Error ? err.message : 'Could not accept invitation.');
+    } finally {
+      setBusyAuth(false);
+    }
+  };
+
+  const handleDeclineInvite = async (invite: StaffInvite) => {
+    if (!user) return;
+    setBusyAuth(true);
+    try {
+      await declineStaffInvite(invite.id, user.uid);
+      setPendingInvites((prev) => prev.filter((i) => i.id !== invite.id));
+      addToast('info', `Declined invitation to ${invite.shopName}.`);
+    } catch (err) {
+      addToast('error', err instanceof Error ? err.message : 'Could not decline invitation.');
     } finally {
       setBusyAuth(false);
     }
@@ -357,14 +507,22 @@ function ZynqoApp() {
         <AuthOnboarding
           user={user}
           memberships={memberships}
+          pendingInvites={pendingInvites}
           language={language}
           theme={theme}
           busy={busyAuth || loadingShop}
           onChangeLanguage={handleLanguageChange}
           onToggleTheme={handleThemeToggle}
           onSignInGoogle={handleSignIn}
+          onEmailSignIn={handleEmailSignIn}
+          onEmailSignUp={handleEmailSignUp}
+          onResetPassword={handleResetPassword}
+          onResendVerification={handleResendVerification}
+          onRefreshUser={handleRefreshUser}
           onSignOut={() => logOut()}
           onSelectShop={(id) => openShop(id, user?.uid)}
+          onAcceptInvite={handleAcceptInvite}
+          onDeclineInvite={handleDeclineInvite}
           onCreateShop={handleCreateLiveShop}
           onLaunchDemo={handleLaunchDemo}
         />

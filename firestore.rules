@@ -58,6 +58,12 @@ service cloud.firestore {
         (exists(memberPath(shopId, request.auth.uid)) && get(memberPath(shopId, request.auth.uid)).data.status == 'active')
       );
     }
+    function isActiveMemberAfter(shopId, expectedRole) {
+      return isSignedIn() &&
+        existsAfter(memberPath(shopId, request.auth.uid)) &&
+        getAfter(memberPath(shopId, request.auth.uid)).data.status == 'active' &&
+        getAfter(memberPath(shopId, request.auth.uid)).data.role == expectedRole;
+    }
     function memberRole(shopId) {
       return isShopOwner(shopId) ? 'owner' : get(memberPath(shopId, request.auth.uid)).data.role;
     }
@@ -124,7 +130,7 @@ service cloud.firestore {
 
     function isValidMember(d) {
       return d.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'permissions']) &&
-        d.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'branchIds', 'permissions', 'status', 'language', 'invitedBy', 'createdAt', 'updatedAt']) &&
+        d.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'branchIds', 'permissions', 'status', 'language', 'invitedBy', 'inviteId', 'createdAt', 'updatedAt']) &&
         isValidId(d.uid) &&
         isStr(d.email, 3, 200) &&
         isStr(d.displayName, 1, 120) &&
@@ -133,7 +139,24 @@ service cloud.firestore {
         d.permissions is map &&
         (!('branchIds' in d) || (d.branchIds is list && d.branchIds.size() <= 50)) &&
         (!('language' in d) || isStr(d.language, 2, 10)) &&
-        (!('invitedBy' in d) || isStr(d.invitedBy, 0, 128));
+        (!('invitedBy' in d) || isStr(d.invitedBy, 0, 128)) &&
+        (!('inviteId' in d) || isStr(d.inviteId, 0, 128));
+    }
+
+    function isValidInvite(d) {
+      return d.keys().hasAll(['shopId', 'shopName', 'email', 'displayName', 'role', 'branchIds', 'permissions', 'status', 'invitedBy']) &&
+        d.keys().hasOnly(['shopId', 'shopName', 'email', 'displayName', 'role', 'branchIds', 'permissions', 'status', 'invitedBy', 'invitedByName', 'acceptedByUid', 'createdAt', 'acceptedAt', 'updatedAt']) &&
+        isValidId(d.shopId) &&
+        isStr(d.shopName, 1, 160) &&
+        isStr(d.email, 3, 200) &&
+        isStr(d.displayName, 1, 120) &&
+        d.role in ['manager', 'cashier', 'inventory'] &&
+        d.branchIds is list && d.branchIds.size() <= 50 &&
+        d.permissions is map &&
+        d.status in ['pending', 'accepted', 'declined', 'revoked'] &&
+        isValidId(d.invitedBy) &&
+        (!('invitedByName' in d) || isStr(d.invitedByName, 0, 120)) &&
+        (!('acceptedByUid' in d) || isStr(d.acceptedByUid, 0, 128));
     }
 
     function isValidProduct(d) {
@@ -152,7 +175,7 @@ service cloud.firestore {
         (!('brand' in d) || isStr(d.brand, 0, 80)) &&
         (!('mrp' in d) || isNonNegNum(d.mrp)) &&
         (!('supplierId' in d) || isStr(d.supplierId, 0, 128)) &&
-        (!('imageUrl' in d) || isStr(d.imageUrl, 0, 600));
+        (!('imageUrl' in d) || (isStr(d.imageUrl, 0, 120000) && (d.imageUrl == '' || d.imageUrl.matches('^(https?://|/src/assets/images/|data:image/(jpeg|jpg|png|webp);base64,).*'))));
     }
 
     function isValidBatch(d) {
@@ -384,12 +407,52 @@ service cloud.firestore {
         request.auth.uid == userId &&
         isValidUserShop(incoming()) &&
         incoming().shopId == shopId &&
-        ((incoming().role == 'owner' && isShopOwnerAfter(shopId)) || isActiveMember(shopId));
+        (
+          (incoming().role == 'owner' && isShopOwnerAfter(shopId)) ||
+          isActiveMember(shopId) ||
+          isActiveMemberAfter(shopId, incoming().role)
+        );
       allow update: if isVerified() && isValidId(userId) && isValidId(shopId) &&
         request.auth.uid == userId && isValidUserShop(incoming()) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['shopName']);
       allow delete: if isVerified() && isValidId(userId) && isValidId(shopId) &&
         (request.auth.uid == userId || isShopOwner(shopId));
+    }
+
+    // Employee Invitations (email-matched, zero privilege escalation)
+    match /invites/{inviteId} {
+      allow list: if isSignedIn() && (
+        ('email' in request.auth.token && request.auth.token.email != null && resource.data.email == request.auth.token.email.lower()) ||
+        hasPerm(resource.data.shopId, 'canManageStaff')
+      );
+      allow get: if isSignedIn() && isValidId(inviteId) && (
+        ('email' in request.auth.token && request.auth.token.email != null && resource.data.email == request.auth.token.email.lower()) ||
+        hasPerm(resource.data.shopId, 'canManageStaff')
+      );
+      allow create: if isVerified() && isValidId(inviteId) &&
+        isValidInvite(incoming()) &&
+        hasPerm(incoming().shopId, 'canManageStaff') &&
+        incoming().status == 'pending' &&
+        incoming().invitedBy == request.auth.uid;
+      allow update: if isVerified() && isValidId(inviteId) &&
+        isValidInvite(incoming()) &&
+        existing().status == 'pending' &&
+        incoming().shopId == existing().shopId &&
+        incoming().email == existing().email &&
+        incoming().role == existing().role &&
+        (
+          ('email' in request.auth.token && request.auth.token.email != null &&
+            existing().email == request.auth.token.email.lower() &&
+            incoming().status in ['accepted', 'declined'] &&
+            incoming().acceptedByUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedByUid', 'acceptedAt', 'updatedAt'])) ||
+          (hasPerm(existing().shopId, 'canManageStaff') &&
+            incoming().status == 'revoked' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+      allow delete: if isVerified() && isValidId(inviteId) &&
+        hasPerm(existing().shopId, 'canManageStaff') &&
+        existing().status != 'accepted';
     }
 
     // =========================================================
@@ -426,7 +489,23 @@ service cloud.firestore {
           incoming().uid == memberUid &&
           (
             (memberUid == request.auth.uid && incoming().role == 'owner' && isShopOwnerAfter(shopId)) ||
-            (hasPerm(shopId, 'canManageStaff') && incoming().role != 'owner')
+            (hasPerm(shopId, 'canManageStaff') && incoming().role != 'owner') ||
+            (memberUid == request.auth.uid &&
+              incoming().role != 'owner' &&
+              incoming().status == 'active' &&
+              'inviteId' in incoming() &&
+              isValidId(incoming().inviteId) &&
+              exists(/databases/$(database)/documents/invites/$(incoming().inviteId)) &&
+              get(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.status == 'pending' &&
+              get(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.shopId == shopId &&
+              'email' in request.auth.token && request.auth.token.email != null &&
+              get(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.email == request.auth.token.email.lower() &&
+              incoming().email == request.auth.token.email.lower() &&
+              getAfter(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.status == 'accepted' &&
+              getAfter(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.acceptedByUid == request.auth.uid &&
+              incoming().role == get(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.role &&
+              incoming().permissions == get(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.permissions &&
+              incoming().branchIds == get(/databases/$(database)/documents/invites/$(incoming().inviteId)).data.branchIds)
           );
         allow update: if isVerified() && isValidId(memberUid) && isValidMember(incoming()) &&
           incoming().uid == existing().uid &&

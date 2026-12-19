@@ -207,6 +207,198 @@ app.post('/api/assistant', requireFirebaseAuth, async (req, res) => {
   }
 });
 
+// Request schema for real product photo lookup via Open Food Facts
+const productImageLookupSchema = z.object({
+  name: z.string().trim().max(160).optional().default(''),
+  brand: z.string().trim().max(80).optional().default(''),
+  barcode: z.string().trim().max(64).optional().default(''),
+  category: z.string().trim().max(80).optional().default(''),
+});
+
+interface OffProduct {
+  code?: string;
+  product_name?: string;
+  brands?: string;
+  image_front_small_url?: string;
+  image_front_url?: string;
+}
+
+export interface ProductImageCandidate {
+  title: string;
+  brand: string;
+  barcode: string;
+  imageUrl: string;
+  matchType: 'barcode' | 'brand' | 'category';
+}
+
+const GROCERY_CATEGORY_TAGS: Array<{ keywords: string[]; tag: string }> = [
+  { keywords: ['groundnut', 'peanut'], tag: 'groundnut-oils' },
+  { keywords: ['mustard oil', 'kachi ghani'], tag: 'mustard-oils' },
+  { keywords: ['sunflower'], tag: 'sunflower-oils' },
+  { keywords: ['coconut oil'], tag: 'coconut-oils' },
+  { keywords: ['gingelly', 'sesame oil', 'til oil'], tag: 'sesame-oils' },
+  { keywords: ['olive oil'], tag: 'olive-oils' },
+  { keywords: ['rice bran oil'], tag: 'rice-bran-oils' },
+  { keywords: ['cooking oil', 'refined oil', 'oil'], tag: 'vegetable-oils' },
+  { keywords: ['ghee'], tag: 'ghee' },
+  { keywords: ['butter'], tag: 'butters' },
+  { keywords: ['paneer'], tag: 'cheeses' },
+  { keywords: ['curd', 'yogurt', 'dahi'], tag: 'yogurts' },
+  { keywords: ['milk'], tag: 'milks' },
+  { keywords: ['basmati', 'rice', 'ponni', 'sona masoori'], tag: 'rices' },
+  { keywords: ['atta', 'maida', 'besan', 'flour', 'rava', 'sooji'], tag: 'flours' },
+  { keywords: ['dal', 'lentil', 'moong', 'toor', 'urad', 'chana'], tag: 'lentils' },
+  { keywords: ['salt'], tag: 'salts' },
+  { keywords: ['sugar', 'jaggery'], tag: 'sugars' },
+  { keywords: ['turmeric', 'masala', 'chilli', 'chili', 'coriander', 'pepper', 'spice', 'jeera', 'cumin'], tag: 'spices' },
+  { keywords: ['noodle', 'maggi', 'vermicelli', 'pasta', 'semiya'], tag: 'noodles' },
+  { keywords: ['biscuit', 'cookie', 'rusk', 'cracker'], tag: 'biscuits' },
+  { keywords: ['tea', 'chai'], tag: 'teas' },
+  { keywords: ['coffee'], tag: 'coffees' },
+  { keywords: ['honey'], tag: 'honeys' },
+  { keywords: ['jam'], tag: 'jams' },
+  { keywords: ['ketchup', 'sauce'], tag: 'ketchups' },
+  { keywords: ['juice'], tag: 'fruit-juices' },
+  { keywords: ['chocolate'], tag: 'chocolates' },
+  { keywords: ['chips', 'mixture', 'namkeen', 'snack', 'bhujia'], tag: 'snacks' },
+];
+
+function slugifyTag(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60);
+}
+
+function isAllowedOffImageUrl(url: string): boolean {
+  return (
+    typeof url === 'string' &&
+    url.startsWith('https://images.openfoodfacts.org/') &&
+    url.length <= 500
+  );
+}
+
+async function fetchJsonSafe(url: string): Promise<Record<string, unknown> | null> {
+  try {
+    const resp = await fetch(url, {
+      headers: { 'User-Agent': 'ZYNQO-Grocery-App/1.0' },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!resp.ok) return null;
+    const ct = resp.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) return null;
+    return (await resp.json()) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+app.post('/api/product-image-lookup', requireFirebaseAuth, async (req, res) => {
+  const parsed = productImageLookupSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid product lookup parameters.' });
+    return;
+  }
+
+  const { name, brand, barcode, category } = parsed.data;
+  const queryText = [brand, name].filter(Boolean).join(' ').trim() || category.trim();
+  if (!queryText && !barcode) {
+    res.status(400).json({ error: 'Enter a product name, brand, or barcode first.' });
+    return;
+  }
+
+  const webSearchUrl = `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(
+    `${queryText || barcode} india product`.trim()
+  )}`;
+
+  const seenUrls = new Set<string>();
+  const results: ProductImageCandidate[] = [];
+  let exactBrandFound = false;
+
+  const pushCandidate = (p: OffProduct, matchType: ProductImageCandidate['matchType']) => {
+    const imgUrl = (p.image_front_small_url || p.image_front_url || '').trim();
+    if (!isAllowedOffImageUrl(imgUrl) || seenUrls.has(imgUrl)) return;
+    seenUrls.add(imgUrl);
+    results.push({
+      title: (p.product_name || 'Product').trim().slice(0, 120),
+      brand: (p.brands || '').trim().slice(0, 80),
+      barcode: (p.code || '').trim().slice(0, 64),
+      imageUrl: imgUrl,
+      matchType,
+    });
+  };
+
+  // 1. Exact barcode match via Open Food Facts v2
+  const cleanBarcode = barcode.replace(/\s+/g, '');
+  if (/^\d{8,14}$/.test(cleanBarcode)) {
+    const data = await fetchJsonSafe(
+      `https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(cleanBarcode)}.json?fields=code,product_name,brands,image_front_small_url,image_front_url`
+    );
+    if (data && data.status === 1 && data.product && typeof data.product === 'object') {
+      pushCandidate(data.product as OffProduct, 'barcode');
+      exactBrandFound = results.length > 0;
+    }
+  }
+
+  // Build search tokens for relevance ranking
+  const nameTokens = `${brand} ${name}`
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3);
+
+  // 2. Brand tag search on Open Food Facts India
+  const brandCandidate = brand.trim() || name.trim().split(/\s+/)[0] || '';
+  const brandSlug = slugifyTag(brandCandidate);
+  if (brandSlug.length >= 2 && results.length < 12) {
+    const data = await fetchJsonSafe(
+      `https://in.openfoodfacts.org/api/v2/search?brands_tags=${encodeURIComponent(brandSlug)}&page_size=24&fields=code,product_name,brands,image_front_small_url`
+    );
+    const list = Array.isArray(data?.products) ? (data.products as OffProduct[]) : [];
+    const scored = list
+      .filter((p) => isAllowedOffImageUrl(p.image_front_small_url || ''))
+      .map((p) => {
+        const hay = `${p.product_name || ''} ${p.brands || ''}`.toLowerCase();
+        const score = nameTokens.reduce((acc, tok) => acc + (hay.includes(tok) ? 1 : 0), 0);
+        return { p, score };
+      })
+      .sort((a, b) => b.score - a.score);
+
+    const strongMatches = nameTokens.length >= 2
+      ? scored.filter((s) => s.score >= 2)
+      : scored;
+    if (strongMatches.length > 0) exactBrandFound = true;
+    const toAdd = strongMatches.length > 0 ? strongMatches : scored.slice(0, 6);
+    for (const item of toAdd) {
+      if (results.length >= 12) break;
+      pushCandidate(item.p, 'brand');
+    }
+  }
+
+  // 3. Category tag fallback for regional brands not yet indexed by brand name
+  const combinedLower = `${name} ${brand} ${category}`.toLowerCase();
+  const matchedCat = GROCERY_CATEGORY_TAGS.find((entry) =>
+    entry.keywords.some((kw) => combinedLower.includes(kw))
+  );
+  if (matchedCat && results.length < 10) {
+    const data = await fetchJsonSafe(
+      `https://in.openfoodfacts.org/api/v2/search?categories_tags_en=${encodeURIComponent(matchedCat.tag)}&page_size=12&fields=code,product_name,brands,image_front_small_url`
+    );
+    const list = Array.isArray(data?.products) ? (data.products as OffProduct[]) : [];
+    for (const p of list) {
+      if (results.length >= 12) break;
+      pushCandidate(p, 'category');
+    }
+  }
+
+  res.json({
+    results,
+    exactBrandFound,
+    source: 'Open Food Facts',
+    webSearchUrl,
+  });
+});
+
 async function startServer() {
   const port = Number(process.env.PORT) || 3000;
   const isProd = process.env.NODE_ENV === 'production';

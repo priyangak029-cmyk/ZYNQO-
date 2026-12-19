@@ -168,7 +168,26 @@ export interface ShopMember {
   status: 'active' | 'inactive';
   language?: LanguageCode;
   invitedBy?: string;
+  inviteId?: string;
   createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface StaffInvite {
+  id: string;
+  shopId: string;
+  shopName: string;
+  email: string;
+  displayName: string;
+  role: Exclude<UserRole, 'owner'>;
+  branchIds: string[];
+  permissions: RolePermissions;
+  status: 'pending' | 'accepted' | 'declined' | 'revoked';
+  invitedBy: string;
+  invitedByName?: string;
+  acceptedByUid?: string;
+  createdAt?: Timestamp;
+  acceptedAt?: Timestamp;
   updatedAt?: Timestamp;
 }
 
